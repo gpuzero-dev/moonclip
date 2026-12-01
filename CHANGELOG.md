@@ -19,6 +19,12 @@
   between two float16 values always rounded up, where torch's `.half()`
   rounds to the even one. Both conversions are now checked against every one
   of their inputs.
+- **A checkpoint holding NumPy arrays restores on Python 3.14 (GPU-565).**
+  Python 3.14 pickles at protocol 5 by default, and NumPy writes an array
+  there through `numpy._core.numeric._frombuffer`, which the restricted
+  unpickler of 0.4.3 refused: a run whose state held NumPy's RNG state could
+  not be restored. It builds an array from its bytes and nothing else, and
+  is now allowed.
 
 ## 0.4.4 — 2026-12-01
 

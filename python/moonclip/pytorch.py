@@ -297,6 +297,12 @@ _SAFE_GLOBALS = frozenset(
         ("numpy._core.multiarray", "_reconstruct"),
         ("numpy.core.multiarray", "scalar"),
         ("numpy._core.multiarray", "scalar"),
+        # How NumPy pickles a contiguous array at protocol 5, which is
+        # `pickle.dumps`'s default from Python 3.14: an array from its bytes,
+        # dtype and shape. Without it every checkpoint holding NumPy's RNG
+        # state was refused on 3.14 (GPU-564).
+        ("numpy.core.numeric", "_frombuffer"),
+        ("numpy._core.numeric", "_frombuffer"),
     }
 )
 
