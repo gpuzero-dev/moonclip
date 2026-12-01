@@ -1387,19 +1387,27 @@ impl Core {
         if self.config.world_size > 1 {
             self.reload_manifest()?;
         }
-        let manifest = self.lock_manifest();
-        let snap = manifest
-            .snapshots
-            .iter()
-            .rev()
-            .find(|s| s.finalized)
-            .ok_or_else(|| MoonclipError::NotFound("No finalized snapshots".into()))?
-            .clone();
-        drop(manifest);
+        // The newest is chosen under the lock and loaded after it, and a full
+        // merge finishing in between publishes it under a new id: the one
+        // chosen is then gone from the manifest, and the load a NotFound. So
+        // a choice the merger took away is made again; any other error stands.
+        loop {
+            let manifest = self.lock_manifest();
+            let id = manifest
+                .snapshots
+                .iter()
+                .rev()
+                .find(|s| s.finalized)
+                .ok_or_else(|| MoonclipError::NotFound("No finalized snapshots".into()))?
+                .id;
+            drop(manifest);
 
-        let id = snap.id;
-        let data = self.load(id)?;
-        Ok((id, data))
+            match self.load(id) {
+                Err(MoonclipError::NotFound(_))
+                    if !self.lock_manifest().snapshots.iter().any(|s| s.id == id) => {}
+                result => return result.map(|data| (id, data)),
+            }
+        }
     }
 
     /// What a snapshot holds, with none of its bytes.

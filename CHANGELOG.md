@@ -10,6 +10,11 @@
   `max_full_snapshots=1`, step 1 pinned, a save of step 2 left step 1 alone.
   The newest snapshot and the full it is computed against are no longer
   candidates, as they already were not for the cap on the total.
+- **`load_latest()` no longer fails while the merger runs (GPU-564).** It
+  chose the newest snapshot and then loaded it, and a full merge finishing
+  in between published it under a new id: the load answered "Snapshot not
+  found" for a checkpoint that was there. A choice the merger took away is
+  now made again.
 
 ## 0.4.3 — 2026-11-27
 
