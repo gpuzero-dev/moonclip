@@ -364,10 +364,6 @@ fn run_ops(start: Settings, merger: Option<(usize, usize)>, async_save: bool, op
     // pins whose snapshot is still there, so a pin a merge or retention threw
     // away would vanish from it as well (GPU-154, GPU-468).
     let mut pins: BTreeSet<u64> = Default::default();
-    // With a window, a save at a step that is a multiple of it syncs on its
-    // own (GPU-517), on the syncer's thread: the remote has moved since the
-    // last `Sync` here, so that one is no baseline for the next.
-    let mut synced_on_its_own = false;
 
     for op in ops {
         trace.push_str(&format!("\n  {op:?}"));
@@ -388,7 +384,6 @@ fn run_ops(start: Settings, merger: Option<(usize, usize)>, async_save: bool, op
                     .map_err(|e| TestCaseError::fail(format!("save {step}: {e}")))?;
                 saved.insert(seq, state);
                 newest = Some((step, seq));
-                synced_on_its_own |= settings.window.is_some_and(|w| step % w == 0);
             }
             Op::Pin(i) | Op::Unpin(i) => {
                 coord.flush().unwrap();
@@ -443,15 +438,11 @@ fn run_ops(start: Settings, merger: Option<(usize, usize)>, async_save: bool, op
                 // no deletes, so it cannot take away the point the remote had.
                 // Restore drops what is incomplete, so this is the only place
                 // deletes sent too early show: as a resume from further back,
-                // or from step 0 (GPU-530).
-                //
-                // Not across a checkpoint sync of the window's own: one
-                // racing a rewind has been seen to leave the remote further
-                // back, and is GPU-567's to explain, not this check's.
-                prop_assert!(synced_on_its_own || restored_seq >= remote_seq,
-                    "a failed sync took the remote from seq {:?} back to {:?}", remote_seq, restored_seq);
+                // or from step 0 (GPU-530). Across the checkpoint syncs a
+                // window starts on its own as well: one racing a rewind took
+                // the remote back to a point older than its last (GPU-567).
+                prop_assert!(restored_seq >= remote_seq, "a failed sync took the remote from seq {:?} back to {:?}", remote_seq, restored_seq);
                 remote_seq = restored_seq;
-                synced_on_its_own = false;
             }
             Op::Reopen(s) => {
                 coord.flush().unwrap();
