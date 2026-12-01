@@ -2229,15 +2229,18 @@ impl Core {
         // window with one full in it dropped the other.
         if let Some(window) = manifest.retention.window_steps {
             // The newest is never a candidate, so it holds through the loop.
-            // Not a pinned one: a pin can outlive a rewind past it (see
-            // `Core::drop_abandoned`), and measured from it the window
-            // evicted every step the resumed run saved (GPU-530).
+            // The newest save, last in the manifest, not the largest step: a
+            // rewind leaves larger steps behind - a pin, or a full a kept
+            // delta is computed against (see `Core::drop_abandoned`) - and
+            // measured from one of them the window evicted every step the
+            // resumed run saved (GPU-530), the pinned one until it was
+            // unpinned, the base for good.
             let newest = manifest
                 .snapshots
                 .iter()
-                .filter(|s| s.finalized && !s.pinned)
-                .map(|s| s.step)
-                .max();
+                .rev()
+                .find(|s| s.finalized)
+                .map(|s| s.step);
             let oldest_kept = newest.unwrap_or(0).saturating_sub(window);
             let fallback: Vec<Uuid> = manifest
                 .snapshots

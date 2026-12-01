@@ -27,6 +27,11 @@
   published it: a `pin()` that returned true in between was folded away with
   the rest. The merge now checks again before it publishes, and stands down,
   removing what it wrote.
+- **The retention window measures from the newest save (GPU-564).** It
+  measured from the largest unpinned step, and a resume from an older step
+  can leave a larger one behind: the full a kept delta is computed against.
+  Once the pin that had kept it was lifted, every new save fell outside the
+  window and was evicted as it was written.
 
 ## 0.4.3 — 2026-11-27
 
