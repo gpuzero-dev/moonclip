@@ -908,6 +908,23 @@ pub(crate) fn do_full_merge_within(
     let mut manifest = crate::manifest::lock_manifest(manifest_lock);
     let delta_ids: Vec<Uuid> = deltas.iter().map(|s| s.id).collect();
 
+    // Pinned while the lock was down: the check at the top saw the pins of
+    // that moment, and a `pin()` that returned true during the writes above
+    // was then folded away with the rest (GPU-468). So the merge stands down,
+    // as it would have had the pin come first, and its files go with it.
+    if manifest
+        .snapshots
+        .iter()
+        .any(|s| s.pinned && (s.id == base_id || delta_ids.contains(&s.id)))
+    {
+        drop(manifest);
+        for pack in merged_snap.ranks.values().filter_map(|r| r.pack_file.as_ref()) {
+            let _ = storage.delete(pack);
+        }
+        let _ = storage.remove_dir(&merged_dir);
+        return Ok(MergeOutcome::NothingToMerge);
+    }
+
     // Publish the new manifest *before* deleting anything it replaces.
     //
     // The other order — delete, then record — has a window in which the

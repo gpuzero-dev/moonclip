@@ -22,6 +22,11 @@
   came last: every resume after the merge went back to the abandoned
   history. The merged snapshot now takes the place of the newest delta it
   folds.
+- **A pin set while a merge runs holds (GPU-564).** A full merge checked for
+  pins when it started, wrote the merged snapshot without the lock, and
+  published it: a `pin()` that returned true in between was folded away with
+  the rest. The merge now checks again before it publishes, and stands down,
+  removing what it wrote.
 
 ## 0.4.3 — 2026-11-27
 
