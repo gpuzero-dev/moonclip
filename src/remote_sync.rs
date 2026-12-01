@@ -383,8 +383,14 @@ impl RemoteSyncer {
     /// Pass the narrowest path that covers what changed. A file already on the
     /// remote is skipped by name, found in one listing of the prefix there, so
     /// a prefix over a directory that keeps growing lists all of it, every
-    /// call. A single file's path lists one. The same rule makes this right
-    /// only for files that are never rewritten after they appear.
+    /// call. The same rule makes it right only for files that are never
+    /// rewritten after they appear, like Ravex's metrics chunks.
+    ///
+    /// A file at the top of the store, named by its own path
+    /// (`status.json`), is the exception: it is copied every time, whether
+    /// the remote has it or not. That is how a file that is rewritten goes up,
+    /// as Ravex's `status.json` does at every checkpoint, and it costs one PUT
+    /// and no listing.
     ///
     /// Runs on the syncer's own thread, in order with the periodic syncs and
     /// `sync_now`. A failure is logged there, as the periodic one's is. An
