@@ -142,13 +142,13 @@ against how much a lost machine costs. The syncs say nothing unless
 `restore_from_remote()` brings a store with an empty local directory back from
 the bucket.
 
-**Trust.** Restoring a checkpoint unpickles part of it: optimizer and
-scheduler state, and the metadata of each state dict. Anyone who can write to
-the directory or the bucket can therefore run code in the process that
-restores from it, as with `torch.load(..., weights_only=False)`. Give write
-access to a checkpoint bucket only to what you would let run code on your
-training machines, and do not restore checkpoints from a source you do not
-trust.
+**Trust.** Restoring reads only tensors and plain data from a checkpoint,
+never code: the non-tensor part (optimizer and scheduler scalars, the
+structure of each state dict, RNG state) goes through an allow-list, and
+anything else fails with `moonclip.pytorch.UnsafeCheckpoint`, with no
+fallback (GPU-538, `SECURITY.md`). Write access to the directory or the
+bucket still decides what a resume trains on, so give it only to what you
+trust with your runs.
 
 `moonclip.Bucket` is the same client for plain files: whole objects by path
 (`get`, `put`, `list`), with no manifest and no tensors, for whatever has to
