@@ -434,28 +434,60 @@ fn write_index(storage: &dyn StorageBackend, manifest: &mut Manifest, sweep: boo
     Ok(())
 }
 
+/// The index and its journal as one consistent view: the index's bytes, the
+/// index with its records applied, and how many were.
+///
+/// Another thread can compact while this reads - the save thread while the
+/// sync thread reads the store - writing the next index and then removing
+/// the journal this one is replaying. Read then, the old index came back
+/// without its records: a view missing every save since the last index,
+/// which a sync put up on the remote as its newest point (GPU-567). So the
+/// index is read again after the replay, and the whole read again if it
+/// changed. If it did not, no removal had begun - one only starts after the
+/// next index is written - and the records read are a prefix of its journal.
+fn read_consistent(storage: &dyn StorageBackend) -> Result<Option<(Vec<u8>, IndexIn, u64)>> {
+    for _ in 0..16 {
+        let data = match storage.get(MANIFEST) {
+            Ok(data) => data,
+            Err(MoonclipError::NotFound(_)) => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        let mut index: IndexIn = serde_json::from_slice(unseal(&data, MANIFEST, false)?).map_err(serialization)?;
+        let records = replay(storage, index.generation, &mut index.snapshots);
+        let unchanged = match storage.get(MANIFEST) {
+            Ok(again) => again == data,
+            Err(MoonclipError::NotFound(_)) => false,
+            Err(e) => return Err(e),
+        };
+        if unchanged {
+            return Ok(Some((data, index, records)));
+        }
+    }
+    Err(MoonclipError::Storage(format!(
+        "{MANIFEST} kept changing while it was read: sixteen tries, each overtaken by a rewrite"
+    )))
+}
+
 /// The index as it stands with its journal applied, ready to put in another
 /// store, or `None` when there is none: what a sync sends to the bucket.
 /// Built from the entries alone, without reading a snapshot's `ranks.json`,
 /// which is a request each on a store a sync walks often (GPU-422). Without
 /// a journal, the index as it is.
 pub fn current_index(storage: &dyn StorageBackend) -> Result<Option<Vec<u8>>> {
-    let data = match storage.get(MANIFEST) {
-        Ok(data) => data,
-        Err(MoonclipError::NotFound(_)) => return Ok(None),
+    let (data, mut index, records) = match read_consistent(storage) {
+        Ok(Some(read)) => read,
+        Ok(None) => return Ok(None),
+        // An index this cannot read goes as it is, as every index did before
+        // there was a journal: the sync is not where a damaged one is judged.
+        Err(MoonclipError::Serialization(_) | MoonclipError::IntegrityError { .. }) => match storage.get(MANIFEST) {
+            Ok(data) => return Ok(Some(data[..data.iter().rposition(|&b| b != 0).map_or(0, |i| i + 1)].to_vec())),
+            Err(MoonclipError::NotFound(_)) => return Ok(None),
+            Err(e) => return Err(e),
+        },
         Err(e) => return Err(e),
     };
-    let as_is = data[..data.iter().rposition(|&b| b != 0).map_or(0, |i| i + 1)].to_vec();
-    // An index this cannot read goes as it is, as every index did before
-    // there was a journal: the sync is not where a damaged one is judged.
-    let Some(mut index) = unseal(&data, MANIFEST, false)
-        .ok()
-        .and_then(|body| serde_json::from_slice::<IndexIn>(body).ok())
-    else {
-        return Ok(Some(as_is));
-    };
-    if replay(storage, index.generation, &mut index.snapshots) == 0 {
-        return Ok(Some(as_is));
+    if records == 0 {
+        return Ok(Some(data[..data.iter().rposition(|&b| b != 0).map_or(0, |i| i + 1)].to_vec()));
     }
     // A generation the bucket has no journal for, so a reader there never
     // replays this disk's records over it.
@@ -480,20 +512,33 @@ pub fn load(
     storage: &dyn StorageBackend,
     previous: Option<&mut Manifest>,
 ) -> Result<Option<Manifest>> {
-    let data = match storage.get(MANIFEST) {
-        Ok(data) => data,
-        Err(MoonclipError::NotFound(_)) => return Ok(None),
-        Err(e) => return Err(e),
+    Ok(load_inner(storage, previous)?.map(|(manifest, _)| manifest))
+}
+
+/// [`load`], and whether the newest finalised snapshot the manifest names was
+/// one of those left out. A reader on another thread than the writer - the
+/// sync - asks: files a merge or a rewind removed while it read make the
+/// newest look unreadable, and a view without it names an older point
+/// (GPU-567).
+pub fn load_view(storage: &dyn StorageBackend) -> Result<Option<(Manifest, bool)>> {
+    load_inner(storage, None)
+}
+
+fn load_inner(
+    storage: &dyn StorageBackend,
+    previous: Option<&mut Manifest>,
+) -> Result<Option<(Manifest, bool)>> {
+    let Some((_, index, records)) = read_consistent(storage)? else {
+        return Ok(None);
     };
-    let index: IndexIn = serde_json::from_slice(unseal(&data, MANIFEST, false)?).map_err(serialization)?;
     if index.format_version > FORMAT_VERSION {
         return Err(MoonclipError::Config(format!(
             "{MANIFEST} is format {}, written by a newer Moonclip than this one, which reads up to {FORMAT_VERSION}",
             index.format_version
         )));
     }
-    let mut heads = index.snapshots;
-    let records = replay(storage, index.generation, &mut heads);
+    let heads = index.snapshots;
+    let newest = heads.iter().rev().find(|h| h.finalized).map(|h| h.id);
 
     let mut held: HashMap<Uuid, HashMap<u32, RankEntry>> = HashMap::new();
     if let Some(previous) = previous {
@@ -580,7 +625,8 @@ pub fn load(
     };
     disk.heads.extend(unreadable.iter().map(|id| (*id, false)));
     manifest.on_disk = Some(disk);
-    Ok(Some(manifest))
+    let newest_left_out = newest.is_some_and(|id| !manifest.snapshots.iter().any(|s| s.id == id));
+    Ok(Some((manifest, newest_left_out)))
 }
 
 /// Apply `generation`'s journal to the index's `heads`, in sequence, and
