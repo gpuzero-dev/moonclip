@@ -918,14 +918,22 @@ pub(crate) fn do_full_merge_within(
     //
     // The old list is kept so a failed write leaves the in-memory manifest
     // describing what is actually on disk.
+    //
+    // The merged snapshot takes the place of the newest delta it folds, not a
+    // place by step: the manifest is in save order, which `load_latest` reads
+    // as "newest last". A pinned step a rewind left behind (GPU-530) is older
+    // in that order and newer by step, and sorted by step it came last: every
+    // resume after the merge went back to the abandoned history.
     let previous = std::mem::take(&mut manifest.snapshots);
-    manifest.snapshots = previous
+    let folded = |s: &Snapshot| delta_ids.contains(&s.id) || s.id == base_id;
+    // A rewind can have dropped every delta while the merge ran (see
+    // `Core::drop_abandoned`): the result then goes last, where `push` put it.
+    manifest.snapshots = previous.iter().filter(|s| !folded(s)).cloned().collect();
+    let at = previous
         .iter()
-        .filter(|s| !delta_ids.contains(&s.id) && s.id != base_id)
-        .cloned()
-        .collect();
-    manifest.snapshots.push(merged_snap);
-    manifest.snapshots.sort_by_key(|s| s.step);
+        .rposition(|s| delta_ids.contains(&s.id))
+        .map_or(manifest.snapshots.len(), |newest| previous[..newest].iter().filter(|s| !folded(s)).count());
+    manifest.snapshots.insert(at, merged_snap);
 
     if let Err(e) = crate::manifest_io::persist(storage.as_ref(), &mut manifest) {
         manifest.snapshots = previous;

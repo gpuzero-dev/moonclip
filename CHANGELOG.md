@@ -15,6 +15,13 @@
   in between published it under a new id: the load answered "Snapshot not
   found" for a checkpoint that was there. A choice the merger took away is
   now made again.
+- **A merge keeps the order snapshots were saved in (GPU-564).** A full
+  merge sorted the manifest by step, and the newest snapshot is the last one
+  in it. After a resume from an older step, a step the rewind kept because
+  it was pinned is newer by step than every new save, and once sorted it
+  came last: every resume after the merge went back to the abandoned
+  history. The merged snapshot now takes the place of the newest delta it
+  folds.
 
 ## 0.4.3 — 2026-11-27
 
