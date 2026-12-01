@@ -526,3 +526,31 @@ mod tests {
         assert_eq!(drive(&cadence, &mut clock, 15..=21, ms(10), ms(1)), vec![20]);
     }
 }
+
+/// Proofs for every input, with Kani (`cargo kani`): see `INVARIANTS.md`.
+///
+/// `every` starts at the window ([`Cadence::new`], which also makes window
+/// and fulls at least 1) and is only ever set from these two, so proving
+/// that each maps into `[1, window]` proves `every` never leaves it: a save
+/// cadence of zero steps, or past the window, cannot happen.
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn next_every_stays_inside_the_window() {
+        let (current, window): (u64, u64) = (kani::any(), kani::any());
+        kani::assume(window >= 1 && current >= 1 && current <= window);
+        let share: f64 = kani::any();
+        let every = next_every(current, share, window, kani::any());
+        assert!(every >= 1 && every <= window);
+    }
+
+    #[kani::proof]
+    fn bytes_floor_stays_inside_the_window() {
+        let (window, fulls, bytes, full): (u64, u64, u64, u64) = (kani::any(), kani::any(), kani::any(), kani::any());
+        kani::assume(window >= 1 && fulls >= 1);
+        let floor = bytes_floor(window, fulls, bytes, kani::any(), full);
+        assert!(floor >= 1 && floor <= window);
+    }
+}

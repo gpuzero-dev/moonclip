@@ -195,3 +195,26 @@ mod tests {
         assert_eq!(decode_header(&future), None, "a version we cannot read");
     }
 }
+
+/// Proofs for every input, with Kani (`cargo kani`): see `INVARIANTS.md`.
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+
+    /// The header reads back what was written, for every offset and length.
+    #[kani::proof]
+    fn a_header_reads_back_what_was_written() {
+        let (offset, len): (u64, u64) = (kani::any(), kani::any());
+        assert_eq!(decode_header(&encode_header(offset, len)), Some((offset, len)));
+    }
+
+    /// Any bytes at all - a truncated pack, a corrupted one - are read as a
+    /// header or refused, never a panic: recovery reads every pack it finds.
+    #[kani::proof]
+    fn any_bytes_decode_or_are_refused_without_a_panic() {
+        let bytes: [u8; 40] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= bytes.len());
+        let _ = decode_header(&bytes[..len]);
+    }
+}
