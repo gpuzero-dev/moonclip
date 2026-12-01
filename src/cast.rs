@@ -309,78 +309,15 @@ fn fp8_format_for(dtype: &str) -> Option<&'static Fp8Format> {
 ///
 /// NaN never becomes Inf: see [`fp32_bits_to_bf16_bits`].
 pub fn fp32_to_bf16(data: &[u8]) -> Result<Vec<u8>> {
-    if data.len() % 4 != 0 {
-        return Err(MoonclipError::Config(format!(
-            "fp32 data length {} is not a multiple of 4",
-            data.len()
-        )));
-    }
-
-    let n_elements = data.len() / 4;
-    let mut out = vec![0u8; n_elements * 2];
-
-    // Process in chunks for cache locality
-    let chunk_size = 16384; // 16K elements per chunk
-    let src_chunks: Vec<&[u8]> = data.chunks(chunk_size * 4).collect();
-    let dst_chunks: Vec<&mut [u8]> = out.chunks_mut(chunk_size * 2).collect();
-
-    src_chunks
-        .into_par_iter()
-        .zip(dst_chunks)
-        .for_each(|(src, dst)| {
-            let n = src.len() / 4;
-            for i in 0..n {
-                let offset = i * 4;
-                let bits = u32::from_le_bytes([
-                    src[offset],
-                    src[offset + 1],
-                    src[offset + 2],
-                    src[offset + 3],
-                ]);
-
-                let bf16_bytes = fp32_bits_to_bf16_bits(bits).to_le_bytes();
-                dst[i * 2] = bf16_bytes[0];
-                dst[i * 2 + 1] = bf16_bytes[1];
-            }
-        });
-
-    Ok(out)
+    convert::<4, 2>(data, "fp32", |b| fp32_bits_to_bf16_bits(u32::from_le_bytes(b)).to_le_bytes())
 }
 
 /// Cast bf16 bytes back to fp32 bytes (parallel).
 ///
 /// bf16 → fp32 is just padding the lower 16 bits with zeros.
 pub fn bf16_to_fp32(data: &[u8]) -> Result<Vec<u8>> {
-    if data.len() % 2 != 0 {
-        return Err(MoonclipError::Config(format!(
-            "bf16 data length {} is not a multiple of 2",
-            data.len()
-        )));
-    }
-
-    let n_elements = data.len() / 2;
-    let mut out = vec![0u8; n_elements * 4];
-
-    let chunk_size = 16384;
-    let src_chunks: Vec<&[u8]> = data.chunks(chunk_size * 2).collect();
-    let dst_chunks: Vec<&mut [u8]> = out.chunks_mut(chunk_size * 4).collect();
-
-    src_chunks
-        .into_par_iter()
-        .zip(dst_chunks)
-        .for_each(|(src, dst)| {
-            let n = src.len() / 2;
-            for i in 0..n {
-                let offset = i * 4;
-                // bf16 bits go into the upper 16 bits of fp32
-                dst[offset] = 0;
-                dst[offset + 1] = 0;
-                dst[offset + 2] = src[i * 2];
-                dst[offset + 3] = src[i * 2 + 1];
-            }
-        });
-
-    Ok(out)
+    // bf16 is the top half of an fp32.
+    convert::<2, 4>(data, "bf16", |b| [0, 0, b[0], b[1]])
 }
 
 // ─── fp32 → fp16 ────────────────────────────────────────────────────
@@ -389,78 +326,12 @@ pub fn bf16_to_fp32(data: &[u8]) -> Result<Vec<u8>> {
 ///
 /// IEEE 754 half-precision: sign(1) + exponent(5) + mantissa(10)
 pub fn fp32_to_fp16(data: &[u8]) -> Result<Vec<u8>> {
-    if data.len() % 4 != 0 {
-        return Err(MoonclipError::Config(format!(
-            "fp32 data length {} is not a multiple of 4",
-            data.len()
-        )));
-    }
-
-    let n_elements = data.len() / 4;
-    let mut out = vec![0u8; n_elements * 2];
-
-    let chunk_size = 16384;
-    let src_chunks: Vec<&[u8]> = data.chunks(chunk_size * 4).collect();
-    let dst_chunks: Vec<&mut [u8]> = out.chunks_mut(chunk_size * 2).collect();
-
-    src_chunks
-        .into_par_iter()
-        .zip(dst_chunks)
-        .for_each(|(src, dst)| {
-            let n = src.len() / 4;
-            for i in 0..n {
-                let offset = i * 4;
-                let bits = u32::from_le_bytes([
-                    src[offset],
-                    src[offset + 1],
-                    src[offset + 2],
-                    src[offset + 3],
-                ]);
-                let fp16_bits = fp32_bits_to_fp16_bits(bits);
-                let fp16_bytes = fp16_bits.to_le_bytes();
-                dst[i * 2] = fp16_bytes[0];
-                dst[i * 2 + 1] = fp16_bytes[1];
-            }
-        });
-
-    Ok(out)
+    convert::<4, 2>(data, "fp32", |b| fp32_bits_to_fp16_bits(u32::from_le_bytes(b)).to_le_bytes())
 }
 
 /// Cast fp16 bytes back to fp32 bytes (parallel).
 pub fn fp16_to_fp32(data: &[u8]) -> Result<Vec<u8>> {
-    if data.len() % 2 != 0 {
-        return Err(MoonclipError::Config(format!(
-            "fp16 data length {} is not a multiple of 2",
-            data.len()
-        )));
-    }
-
-    let n_elements = data.len() / 2;
-    let mut out = vec![0u8; n_elements * 4];
-
-    let chunk_size = 16384;
-    let src_chunks: Vec<&[u8]> = data.chunks(chunk_size * 2).collect();
-    let dst_chunks: Vec<&mut [u8]> = out.chunks_mut(chunk_size * 4).collect();
-
-    src_chunks
-        .into_par_iter()
-        .zip(dst_chunks)
-        .for_each(|(src, dst)| {
-            let n = src.len() / 2;
-            for i in 0..n {
-                let fp16_bits =
-                    u16::from_le_bytes([src[i * 2], src[i * 2 + 1]]);
-                let fp32_bits = fp16_bits_to_fp32_bits(fp16_bits);
-                let fp32_bytes = fp32_bits.to_le_bytes();
-                let offset = i * 4;
-                dst[offset] = fp32_bytes[0];
-                dst[offset + 1] = fp32_bytes[1];
-                dst[offset + 2] = fp32_bytes[2];
-                dst[offset + 3] = fp32_bytes[3];
-            }
-        });
-
-    Ok(out)
+    convert::<2, 4>(data, "fp16", |b| fp16_bits_to_fp32_bits(u16::from_le_bytes(b)).to_le_bytes())
 }
 
 // ─── fp64 ↔ fp32 ────────────────────────────────────────────────────
@@ -471,36 +342,39 @@ pub fn fp16_to_fp32(data: &[u8]) -> Result<Vec<u8>> {
 /// does and what `tensor.float()` does. Nothing here is lossless; the caller
 /// asked for a narrower checkpoint.
 pub fn fp64_to_fp32(data: &[u8]) -> Result<Vec<u8>> {
-    if data.len() % 8 != 0 {
-        return Err(MoonclipError::Config(format!(
-            "fp64 data length {} is not a multiple of 8",
-            data.len()
-        )));
-    }
-    Ok(data
-        .par_chunks(8)
-        .flat_map_iter(|c| {
-            let v = f64::from_le_bytes(c.try_into().expect("8 bytes"));
-            (v as f32).to_le_bytes()
-        })
-        .collect())
+    convert::<8, 4>(data, "fp64", |b| (f64::from_le_bytes(b) as f32).to_le_bytes())
 }
 
 /// Cast fp32 bytes back to fp64 bytes.
 pub fn fp32_to_fp64(data: &[u8]) -> Result<Vec<u8>> {
-    if data.len() % 4 != 0 {
+    convert::<4, 8>(data, "fp32", |b| (f32::from_le_bytes(b) as f64).to_le_bytes())
+}
+
+/// One element-wise conversion over a whole buffer: `IN` bytes in, `OUT` out,
+/// in parallel. The six conversions above were each this loop written out
+/// again; they now differ only in the element function they pass.
+fn convert<const IN: usize, const OUT: usize>(
+    data: &[u8],
+    what: &str,
+    element: impl Fn([u8; IN]) -> [u8; OUT] + Sync,
+) -> Result<Vec<u8>> {
+    if data.len() % IN != 0 {
         return Err(MoonclipError::Config(format!(
-            "fp32 data length {} is not a multiple of 4",
+            "{what} data length {} is not a multiple of {IN}",
             data.len()
         )));
     }
-    Ok(data
-        .par_chunks(4)
-        .flat_map_iter(|c| {
-            let v = f32::from_le_bytes(c.try_into().expect("4 bytes"));
-            (v as f64).to_le_bytes()
-        })
-        .collect())
+    // 16K elements a task, for cache locality, as before.
+    const CHUNK: usize = 16384;
+    let mut out = vec![0u8; data.len() / IN * OUT];
+    out.par_chunks_mut(CHUNK * OUT)
+        .zip(data.par_chunks(CHUNK * IN))
+        .for_each(|(dst, src)| {
+            for (d, s) in dst.chunks_exact_mut(OUT).zip(src.chunks_exact(IN)) {
+                d.copy_from_slice(&element(s.try_into().expect("chunks_exact")));
+            }
+        });
+    Ok(out)
 }
 
 // ─── fp32 ↔ float8 ──────────────────────────────────────────────────
