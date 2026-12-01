@@ -253,7 +253,7 @@ pub(super) fn recover_or_reclaim_orphans(storage: &dyn StorageBackend, manifest:
 
 /// The store's manifest, or a new one, governed by `config`'s retention.
 ///
-/// **The retention is the opener's, not the store's.** The manifest records
+/// **The retention and lineage are the opener's, not the store's.** The manifest records
 /// the policy it was written under, and an existing store used to keep that
 /// one whatever the manager opening it was given: a run resumed with another
 /// `keep_last`, or moved from a delta at every step to a full every
@@ -264,6 +264,10 @@ pub(super) fn load_manifest(storage: &dyn StorageBackend, config: &CoordinatorCo
     match crate::manifest_io::load(storage, None)? {
         Some(mut manifest) => {
             manifest.retention = config.retention.clone();
+            // And the rollback snapshots it keeps, for the same reason: a
+            // store reopened without them went on protecting the old ones,
+            // over every cap (GPU-566).
+            manifest.lineage = config.lineage.clone();
             Ok(manifest)
         }
         None => Ok(Manifest {

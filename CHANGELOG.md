@@ -25,6 +25,12 @@
   unpickler of 0.4.3 refused: a run whose state held NumPy's RNG state could
   not be restored. It builds an array from its bytes and nothing else, and
   is now allowed.
+- **A store reopened without rollback snapshots stops protecting the old
+  ones (GPU-566).** The manager opening a store set its retention over the
+  store's (GPU-418), but not its lineage: a run resumed with another
+  `rollback_interval_steps`, or none, went on keeping the rollback snapshots
+  of the run that made the store, over every cap. The opener's lineage now
+  governs too, at open and at every re-read.
 
 ## 0.4.4 — 2026-12-01
 

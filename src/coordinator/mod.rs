@@ -2189,6 +2189,7 @@ impl Core {
             // The opener's policy, as at construction (`load_manifest`): the
             // re-read brings back whatever retention was last written.
             read.retention = self.config.retention.clone();
+            read.lineage = self.config.lineage.clone();
             *m = read;
         }
         self.manifest_stale.store(false, Ordering::Relaxed);
