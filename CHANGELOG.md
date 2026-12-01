@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- **A pin no longer costs the run its newest checkpoint (GPU-564).**
+  Retention caps the fulls by removing the oldest one nothing protects, and
+  with the older fulls pinned that was the one just saved:
+  `max_full_snapshots=1`, step 1 pinned, a save of step 2 left step 1 alone.
+  The newest snapshot and the full it is computed against are no longer
+  candidates, as they already were not for the cap on the total.
+
 ## 0.4.3 — 2026-11-27
 
 ### Security

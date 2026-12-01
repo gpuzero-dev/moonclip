@@ -2276,7 +2276,12 @@ impl Core {
                 break;
             }
 
-            // Find oldest removable full snapshot (not a rollback)
+            // Find oldest removable full snapshot: not a rollback, and not the
+            // newest step's group. With the older fulls pinned, the oldest
+            // unprotected full was the one just saved, and a pin cost the run
+            // its newest checkpoint; pass 2 never takes the newest either.
+            let newest = manifest.snapshots.iter().rev().find(|s| s.finalized);
+            let newest_group = newest.map(|s| s.base_snapshot_id.unwrap_or(s.id));
             let oldest_removable = manifest
                 .snapshots
                 .iter()
@@ -2284,6 +2289,7 @@ impl Core {
                     s.base_snapshot_id.is_none()
                         && s.finalized
                         && !rollback_ids.contains(&s.id)
+                        && Some(s.id) != newest_group
                 })
                 .map(|s| s.id);
 
