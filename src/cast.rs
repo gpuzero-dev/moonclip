@@ -996,20 +996,29 @@ fn fp32_bits_to_fp16_bits(bits: u32) -> u16 {
         return sign | 0x7C00; // Overflow → Inf
     }
 
+    // Round to nearest, ties to even, as torch's `.half()` does: up when what
+    // is cut off is more than half a step, or exactly half and the kept part
+    // is odd. Rounding on the first cut bit alone rounded every tie up, one
+    // step away from torch on those values (GPU-564).
+    let round_even = |kept: u32, cut: u32, half: u32| (cut > half || (cut == half && kept & 1 == 1)) as u32;
+
     if new_exp <= 0 {
         if new_exp < -10 {
-            return sign; // Too small → zero
+            return sign; // Below half the smallest subnormal → zero
         }
-        // Denormalized
-        let m = (mantissa | 0x800000) >> (1 - new_exp);
-        let round = (m >> 12) & 1;
-        return sign | ((m >> 13) + round) as u16;
+        // Subnormal: the significand, hidden bit included, shifted to steps
+        // of 2^-24.
+        let m = mantissa | 0x800000;
+        let shift = (14 - new_exp) as u32;
+        let kept = m >> shift;
+        let cut = m & ((1 << shift) - 1);
+        return sign | (kept + round_even(kept, cut, 1 << (shift - 1))) as u16;
     }
 
-    // Normal
-    let round = (mantissa >> 12) & 1;
-    let fp16 = sign | ((new_exp as u16) << 10) | ((mantissa >> 13) as u16);
-    fp16 + round as u16
+    // Normal. A round that carries out of the mantissa steps the exponent up,
+    // and out of the largest finite value into infinity, as it should.
+    let kept = ((new_exp as u32) << 10) | (mantissa >> 13);
+    sign | (kept + round_even(kept, mantissa & 0x1FFF, 0x1000)) as u16
 }
 
 fn fp16_bits_to_fp32_bits(bits: u16) -> u32 {
@@ -1021,14 +1030,17 @@ fn fp16_bits_to_fp32_bits(bits: u16) -> u32 {
         if mantissa == 0 {
             return sign; // Zero
         }
-        // Denormalized → normalize
+        // Subnormal → normalize. Its value is mantissa × 2^-24, which is
+        // 1.m × 2^(-14 - e) once shifted `e` places: -14, not -15, since a
+        // subnormal's exponent is 1 - bias. It was -15, and every fp16
+        // subnormal came back as half its value (GPU-564).
         let mut e = 0i32;
         let mut m = mantissa;
         while (m & 0x400) == 0 {
             m <<= 1;
             e += 1;
         }
-        let new_exp = (127 - 15 - e) as u32;
+        let new_exp = (127 - 14 - e) as u32;
         let new_mantissa = (m & 0x3FF) << 13;
         return sign | (new_exp << 23) | new_mantissa;
     }

@@ -13,6 +13,12 @@
   the next resume went back to it. They are now taken in the order they were
   saved, and a merged snapshot carries the time of the newest delta it
   stands in for.
+- **float16 subnormals load back at their value, and ties round to even
+  (GPU-565).** With `save_dtype` float16, every subnormal - a magnitude
+  below 6.1e-5 - came back at half its value. And an fp32 exactly halfway
+  between two float16 values always rounded up, where torch's `.half()`
+  rounds to the even one. Both conversions are now checked against every one
+  of their inputs.
 
 ## 0.4.4 — 2026-12-01
 
