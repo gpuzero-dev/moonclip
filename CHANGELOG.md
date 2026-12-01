@@ -43,6 +43,17 @@
   store, and an older Moonclip fails on a store this one wrote rather than
   reading it without its journal. The bucket never holds a journal; a sync
   sends the index with it applied.
+- **A sync beside a rewind or a merge no longer takes the bucket back to an
+  older point (GPU-567).** With `window_steps`, a save at a checkpoint
+  starts a sync on its own, while the next saves go on. When the next one
+  went back a step, or the merger folded the newest snapshots, the sync
+  could put up a manifest naming an older point than the bucket held and
+  delete the newer one: its point had gone while it was copied, its copy had
+  failed, or the newest snapshot read as unreadable because its files went
+  while the manifest was being read. A resume from the bucket then started
+  two points back. A sync now puts nothing up unless its point is whole on
+  the bucket, reads the manifest again when its newest was left out, and
+  never reads an index whose journal a compaction removed under it.
 
 ## 0.4.4 — 2026-12-01
 

@@ -574,8 +574,23 @@ fn sync_checkpoint(
     deletes: &Arc<PendingDeletes>,
     remote_steps: &Mutex<Option<Vec<u64>>>,
 ) -> Result<Copied> {
-    let Some(manifest) = manifest_io::load(local.as_ref(), None)? else {
-        return Ok(Copied::default());
+    // A view whose newest snapshot was left out is no view of the point
+    // (GPU-567): a merge or a rewind removed its files while this read
+    // the manifest, and what is left names an older one. Read again - the
+    // writer is done by then - and if the newest still is not there, put
+    // nothing up: the remote stays on its point until the next sync.
+    let mut tries = 0;
+    let manifest = loop {
+        let Some((manifest, newest_left_out)) = manifest_io::load_view(local.as_ref())? else {
+            return Ok(Copied::default());
+        };
+        if !newest_left_out {
+            break manifest;
+        }
+        tries += 1;
+        if tries == 3 {
+            return Ok(Copied::default());
+        }
     };
     let finalized: Vec<&Snapshot> = manifest.snapshots.iter().filter(|s| s.finalized).collect();
     let by_id: HashMap<Uuid, &Snapshot> = finalized.iter().map(|s| (s.id, *s)).collect();
@@ -645,6 +660,21 @@ fn sync_checkpoint(
         // What the remote holds now, asked of the remote: a copy that did not
         // make it is one the manifest must not name.
         there = remote.list("snapshots")?.into_iter().collect();
+        // Nor one of what is older than the point, when the point did not
+        // make it (GPU-567): a rewind dropped it or a merge folded it while it
+        // was being copied, or the copy itself failed. A manifest of what else
+        // is whole names an older point than the one the remote has, and its
+        // deletes take that one away - seen as a resume from two points back.
+        // Nothing goes up; the remote stays on its last point, and the next
+        // sync, from a fresh view, tries again. Asked of the files, not of
+        // save times, so no clock on another machine can hold a run back.
+        let point_whole = point
+            .iter()
+            .filter_map(|id| by_id.get(id))
+            .all(|s| data_files(s).iter().all(|file| there.contains(file)));
+        if round == 0 && !point_whole {
+            return Ok(copied);
+        }
         if let Some(steps) = put_up(&manifest, &there, remote, deletes)? {
             *remote_steps.lock().unwrap() = Some(steps);
         }
@@ -1351,6 +1381,41 @@ mod tests {
 
         assert_eq!(whole_on(&remote), vec![1, 2], "the remote lost its last point");
         assert!(!deletes.drain().is_empty(), "the deletes of what the remote still names were sent");
+    }
+
+    /// GPU-567. A sync whose view of the store is older than the point the
+    /// remote already holds does not put it up. Here a resume goes back from
+    /// step 3 to step 2, queueing the abandoned steps' remote copies for
+    /// deletion, and the new step 2 vanishes before the sync can copy it - a
+    /// window's checkpoint sync racing the save after it. What is whole of
+    /// that view is step 1, saved before the remote's point: put up, it took
+    /// the remote back to step 1 and deleted steps 2 and 3 from it.
+    #[test]
+    fn a_sync_never_takes_the_remote_back_to_an_older_point() {
+        let (_a, _b, local, remote) = two_stores();
+        let sent = Mutex::new(None);
+        saved(&local, &[1, 2, 3]);
+        sync_checkpoint(&local, &remote, &nothing_deleted(), &sent).unwrap();
+        assert_eq!(whole_on(&remote), vec![1, 2, 3]);
+
+        saved(&local, &[2]);
+        let deletes = Arc::new(PendingDeletes::default());
+        for file in remote.list("snapshots").unwrap() {
+            if local.get(&file).is_err() {
+                deletes.push(file);
+            }
+        }
+        let now = manifest_io::load(local.as_ref(), None).unwrap().unwrap();
+        let rewound = now.snapshots.last().unwrap();
+        assert_eq!(rewound.step, 2);
+        for file in data_files(rewound) {
+            local.delete(&file).unwrap();
+        }
+
+        sync_checkpoint(&local, &remote, &deletes, &sent).unwrap();
+
+        assert_eq!(whole_on(&remote), vec![1, 2, 3], "the remote went back to an older point");
+        assert!(!deletes.drain().is_empty(), "the deletes of the remote's point were sent");
     }
 
     /// GPU-422. Once a newer point is up, what only the older one named is
