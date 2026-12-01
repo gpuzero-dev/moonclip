@@ -31,6 +31,18 @@
   `rollback_interval_steps`, or none, went on keeping the rollback snapshots
   of the run that made the store, over every cap. The opener's lineage now
   governs too, at open and at every re-read.
+- **A save costs the same with 40 snapshots or 4000, and the manifest
+  carries checksums (GPU-566).** The index was written whole at every save,
+  one entry per snapshot: 1.25 MB at 4000, and a save went from 4.7 ms to
+  7.8 ms as the store grew (8 KiB tensors, measured on one disk). A save now
+  writes one small journal record, and the index again only when the journal
+  reaches half the store's size, or when the manager closes; it stays at
+  about 5 ms. The index, every `ranks.json` and every record end with a
+  checksum line: one flipped bit in them used to rename a tensor or change
+  its shape without an error. Format 4: this version opens every older
+  store, and an older Moonclip fails on a store this one wrote rather than
+  reading it without its journal. The bucket never holds a journal; a sync
+  sends the index with it applied.
 
 ## 0.4.4 — 2026-12-01
 

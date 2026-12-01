@@ -247,6 +247,11 @@ pub struct Manifest {
     /// See [`crate::manifest_io`] (GPU-261).
     #[serde(skip)]
     pub ranks_written: HashSet<Uuid>,
+    /// What this process last wrote or read of the manifest in storage: the
+    /// base the next journal record is a difference from. Not part of the
+    /// format either; `None` until a read or a write (GPU-566).
+    #[serde(skip)]
+    pub on_disk: Option<crate::manifest_io::OnDisk>,
 }
 
 impl Default for Manifest {
@@ -258,6 +263,7 @@ impl Default for Manifest {
             retention: RetentionPolicy::default(),
             lineage: LineageConfig::default(),
             ranks_written: HashSet::new(),
+            on_disk: None,
         }
     }
 }

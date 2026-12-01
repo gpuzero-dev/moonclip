@@ -680,7 +680,8 @@ fn put_up(
         .filter(|s| there.contains(&manifest_io::ranks_path(s.id)))
         .map(|s| s.id)
         .collect();
-    manifest_io::persist(remote.as_ref(), &mut kept)?;
+    // An index and nothing else: the bucket never holds a journal (GPU-566).
+    manifest_io::persist_index(remote.as_ref(), &mut kept)?;
 
     let mut named: HashSet<String> = HashSet::new();
     for snapshot in &kept.snapshots {
@@ -763,7 +764,12 @@ fn sync_all(
 /// checkpoint that does not load at all.
 fn sync_store(from: &Arc<dyn StorageBackend>, to: &Arc<dyn StorageBackend>) -> Result<()> {
     sync_prefix_skipping(from, to, "", &[MANIFEST])?.log("");
-    sync_prefix(from, to, MANIFEST)?.log(MANIFEST);
+    // The index with this disk's journal applied, not the file as it is:
+    // alone, the file is behind by every record since it was written
+    // (GPU-566).
+    if let Some(index) = manifest_io::current_index(from.as_ref())? {
+        to.put_exact(MANIFEST, &index)?;
+    }
     Ok(())
 }
 
@@ -815,7 +821,9 @@ fn sync_prefix_skipping(
     let files = from
         .list_sized(prefix)?
         .into_iter()
-        .filter(|(file, _)| !skip.contains(&file.as_str()))
+        // Nor the journal: it is this disk's record of changes to its own
+        // index, and the bucket gets an index of its own (GPU-566).
+        .filter(|(file, _)| !skip.contains(&file.as_str()) && !file.starts_with(manifest_io::JOURNAL_DIR))
         .collect();
     copy_absent(from, to, prefix, files)
 }

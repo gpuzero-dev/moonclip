@@ -259,6 +259,25 @@ pub struct Coordinator {
     pub(crate) core: Arc<Core>,
 }
 
+/// A manager closing cleanly folds its journal into the index, so the next
+/// open reads one file instead of replaying records (GPU-566): measured at
+/// 4000 snapshots, 771 ms with the index alone against 1135 ms with half the
+/// store in records. Not after a panic under the lock, whose copy of the
+/// manifest is not to be written; the journal on disk is right either way.
+impl Drop for Coordinator {
+    fn drop(&mut self) {
+        self.wait_idle();
+        if self.core.manifest_stale.load(Ordering::Relaxed) {
+            return;
+        }
+        if let Ok(mut manifest) = self.core.manifest.lock() {
+            if let Err(e) = crate::manifest_io::compact(self.core.storage.as_ref(), &mut manifest) {
+                eprintln!("[Moonclip] Could not fold the journal into the index at close: {e}");
+            }
+        }
+    }
+}
+
 impl Coordinator {
     pub fn new(storage: Arc<dyn StorageBackend>, config: CoordinatorConfig) -> Result<Self> {
         if config.retention.max_full_snapshots == 0 {

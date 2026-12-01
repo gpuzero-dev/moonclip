@@ -2185,7 +2185,9 @@ impl ManifestPanickingStorage {
 
 impl StorageBackend for ManifestPanickingStorage {
     fn put(&self, rel_path: &str, data: &[u8]) -> Result<()> {
-        if rel_path == "manifest.json" && self.armed.load(Ordering::Relaxed) {
+        // The manifest's writes: the index, or a journal record (GPU-566).
+        let manifest = rel_path == "manifest.json" || rel_path.starts_with("journal/");
+        if manifest && self.armed.load(Ordering::Relaxed) {
             panic!("manifest write went wrong");
         }
         self.inner.put(rel_path, data)
@@ -3010,10 +3012,12 @@ fn a_save_writes_its_own_snapshot_and_the_index_and_nothing_else() {
         .filter(|path| !path.ends_with(".pack"))
         .cloned()
         .collect();
-    assert_eq!(
-        written,
-        vec![crate::manifest_io::ranks_path(id), "manifest.json".to_string()]
-    );
+    // Its ranks, and one journal record rather than the whole index
+    // (GPU-566): the index is written again only when the journal is half
+    // the store's size.
+    assert_eq!(written.len(), 2, "{written:?}");
+    assert_eq!(written[0], crate::manifest_io::ranks_path(id));
+    assert!(written[1].starts_with("journal/") && written[1].ends_with(".json"), "{written:?}");
 }
 
 /// The index grows by a short head per snapshot, whatever the model: a few
