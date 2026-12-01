@@ -198,7 +198,11 @@ pub(super) fn recover_or_reclaim_orphans(storage: &dyn StorageBackend, manifest:
             _ => rejects.push(id.clone()),
         }
     }
-    candidates.sort_by_key(|s| s.step);
+    // In the order they were saved, not by step: a delta's base is always
+    // saved before it, but after a resume from an older step it can be a
+    // larger step - a delta at step 1 against a full at step 5 - and sorted by
+    // step that delta came first, found no base, and had its files deleted.
+    candidates.sort_by_key(|s| (s.created_at, s.step));
 
     let mut recovered = 0usize;
     for snapshot in candidates {
@@ -229,7 +233,9 @@ pub(super) fn recover_or_reclaim_orphans(storage: &dyn StorageBackend, manifest:
     }
 
     if recovered > 0 {
-        manifest.snapshots.sort_by_key(|s| s.step);
+        // Save order again, which `load_latest` reads as "newest last": by
+        // step, a write a rewind left behind, pinned, came back as the newest.
+        manifest.snapshots.sort_by_key(|s| (s.created_at, s.step));
         eprintln!(
             "[Moonclip] Recovered {recovered} complete checkpoint(s) a previous \
              run wrote but was killed before recording"

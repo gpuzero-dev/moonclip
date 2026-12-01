@@ -1,5 +1,19 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- **A store rebuilt from its packs keeps its order, and its deltas
+  (GPU-565).** When `manifest.json` is missing or behind, the snapshots are
+  read back from their packs, and they were admitted and listed by step.
+  After a resume from an older step a delta can stand on a full at a larger
+  step: sorted by step it came first, found no base, and its files were
+  deleted. And a step the rewind kept because it was pinned came last, so
+  the next resume went back to it. They are now taken in the order they were
+  saved, and a merged snapshot carries the time of the newest delta it
+  stands in for.
+
 ## 0.4.4 — 2026-12-01
 
 ### Fixed

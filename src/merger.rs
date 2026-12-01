@@ -700,7 +700,11 @@ pub(crate) fn do_full_merge_within(
     // snapshots has to reject the whole thing.
     let last_delta = deltas.last().unwrap();
     let merged_step = last_delta.step;
-    let merged_created_at = chrono::Utc::now();
+    // The newest delta's, not the moment of the merge: the merged snapshot
+    // stands in for that delta, and a store rebuilt from its packs orders
+    // them by this. Stamped now, it would come after the saves made while
+    // the merge ran, and be taken for the newest.
+    let merged_created_at = last_delta.created_at;
     let merged_metadata = {
         let mut m = last_delta.metadata.clone();
         m.insert("full_merge".into(), "true".into());
