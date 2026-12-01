@@ -31,6 +31,8 @@ because it is a state machine over a file system.
 | Without a window, full snapshots kept ≤ `max_full_snapshots` + one per pinned snapshot + `max_rollback_snapshots` + the newest's. | Property, same | GPU-418, 0.0.6 (`max_rollback_snapshots` was never read) |
 | A snapshot announced and never written does not outlive a restart. | Property, same (`CrashMidSave`) | GPU-479 |
 | A store that lost `manifest.json` is rebuilt from its packs to the same snapshots, in the same order. | Property, same (`LoseManifest`) | See the first and third rows. |
+| The manifest read back is the index and its generation's journal records, in sequence; a record lost to a crash or damaged ends the replay there, and what it named is rebuilt from its packs. | Property, same (`LoseJournalTail`), and `a_corrupted_byte_is_an_error_never_wrong_data`, which flips bits in records too | GPU-566 |
+| What a save writes of the manifest does not grow with the store: one journal record, and the whole index once every `n / 2` saves. | Test: `a_save_writes_as_much_manifest_with_800_snapshots_as_with_100` (bytes, not time; fails at 4x with the journal off) | GPU-566: the index was written whole at every save, 1.25 MB at 4000 snapshots. |
 | `load_latest` does not fail because the merger is running. | Property, same | Broken and fixed (GPU-564): a full merge republished the chosen snapshot under a new id between the choice and the read. Only found when the timing lines up. |
 | Ranks sharing a store each load their own shard, through the manager that saved and through a fresh one. | Property: `every_rank_loads_its_own_shard` | GPU-316, 0.0.6 |
 | A panic inside a save leaves a manager that still saves and loads. | Property: `a_panic_inside_a_save_does_not_wall_off_the_manager` | 0.1.0 |
@@ -40,9 +42,10 @@ because it is a state machine over a file system.
 | Invariant | Evidence | History |
 |---|---|---|
 | After a sync that succeeded, the remote restores to the local newest. | Property: `every_history_leaves_a_store_that_restores` | GPU-422 |
-| A sync that fails part-way never moves the remote's restore point back. | Property, same (the link drops after a random number of writes, deletes refused or not) | GPU-530, GPU-477 |
+| A sync that fails part-way never moves the remote's restore point back. | Property, same (the link drops after a random number of writes, deletes refused or not) | GPU-530, GPU-477. **Open (GPU-567):** with a window, the checkpoint sync a save starts on its own, racing a rewind that deletes what it copies, has left the bucket restoring to an older point than before; timing-dependent, not yet explained. The property does not check across such a sync until it is. |
 | A remote missing any subset of its files restores whole or not at all. | Property: `a_remote_missing_files_restores_whole_or_not_at_all` | GPU-206 |
 | No half-written file reaches the remote. | Property: `every_history_leaves_a_store_that_restores` | GPU-262 |
+| The bucket never holds a journal: a sync sends the index with the journal applied. | Property: `every_history_leaves_a_store_that_restores` (every sync is restored on a fresh disk) | GPU-566 |
 | Files beside the checkpoints come back byte for byte. A file at the top of the store (`status.json`) is uploaded at every `sync_prefix`; files under a directory are uploaded once, by name. | Property: `files_beside_the_checkpoints_come_back_as_they_were` | GPU-159. The rule for a directory is by design and now documented on `RemoteSyncer::sync_prefix`: a file rewritten under a directory keeps its first upload. Ravex writes only new files there. |
 
 ## Bytes on disk
@@ -50,7 +53,7 @@ because it is a state machine over a file system.
 | Invariant | Evidence | History |
 |---|---|---|
 | A tensor never loads to bytes other than its own: damaged bytes are an error at load, also after a merge reads them. | Property: `a_corrupted_byte_is_an_error_never_wrong_data` | GPU-462, GPU-468 |
-| **Open counterexample:** the JSON around the tensors (`manifest.json`, a snapshot's `ranks.json`) carries no checksum. One flipped bit there can rename a tensor - `head` loaded as `hdad`, its bytes intact - or change a shape, silently. | Found by the property above on 2026-12-01 | Not fixed: closing it is a checksum on those files, a change of the format on disk. |
+| The JSON around the tensors - the index, every `ranks.json`, every journal record - is checked too: a flipped bit there is an error or a snapshot left out, never a tensor renamed or reshaped. | Property, same | Found by the property above on 2026-12-01 (`head` loaded as `hdad`, its bytes intact); closed by a checksum line on each file (GPU-566, format 4). |
 | A pack header reads back what was written, and any bytes at all decode or are refused without a panic. | Proof: `pack::proofs` | |
 | Decompressing damaged bytes gives an error or bytes, never a panic or an abort. | Property: `decompressing_damaged_bytes_never_panics` | GPU-468 |
 | Every byte transform undone gives back its input: shuffle, XOR delta, zstd, a decompressed prefix. | Property: `codec_properties.rs` | |
