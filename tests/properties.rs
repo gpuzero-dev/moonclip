@@ -31,8 +31,8 @@
 //! shrunk history, which goes into a regression test of its own.
 
 use std::collections::{BTreeMap, HashMap};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 use moonclip::coordinator::{Coordinator, CoordinatorConfig};
 use moonclip::error::Result;
@@ -51,18 +51,19 @@ use proptest::prelude::*;
 /// (GPU-477).
 struct Flaky {
     inner: LocalStorage,
-    puts_left: AtomicUsize,
+    puts_left: Mutex<usize>,
     deletes_fail: AtomicBool,
 }
 
 impl Flaky {
     fn new(dir: &std::path::Path) -> Arc<Self> {
-        Arc::new(Flaky { inner: LocalStorage::new(dir).unwrap(), puts_left: AtomicUsize::new(usize::MAX), deletes_fail: AtomicBool::new(false) })
+        Arc::new(Flaky { inner: LocalStorage::new(dir).unwrap(), puts_left: Mutex::new(usize::MAX), deletes_fail: AtomicBool::new(false) })
     }
     fn check(&self) -> Result<()> {
-        match self.puts_left.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1)) {
-            Ok(_) => Ok(()),
-            Err(_) => Err(moonclip::error::MoonclipError::Storage("remote down".into())),
+        let mut left = self.puts_left.lock().unwrap();
+        match left.checked_sub(1) {
+            Some(n) => { *left = n; Ok(()) }
+            None => Err(moonclip::error::MoonclipError::Storage("remote down".into())),
         }
     }
     fn check_delete(&self) -> Result<()> {
@@ -310,10 +311,10 @@ fn run_ops(start: Settings, merger: Option<(usize, usize)>, async_save: bool, op
                 // A refused delete is retried at the next sync (GPU-477): the
                 // upload, and so the remote's newest, must not suffer for it.
                 let remote_down = fail_after.is_some();
-                remote.puts_left.store(fail_after.unwrap_or(usize::MAX), Ordering::SeqCst);
+                *remote.puts_left.lock().unwrap() = fail_after.unwrap_or(usize::MAX);
                 remote.deletes_fail.store(deletes_fail, Ordering::SeqCst);
                 let synced = coord.sync_now();
-                remote.puts_left.store(usize::MAX, Ordering::SeqCst);
+                *remote.puts_left.lock().unwrap() = usize::MAX;
                 remote.deletes_fail.store(false, Ordering::SeqCst);
                 for f in remote.list("").unwrap() {
                     prop_assert!(!f.contains(".moonclip-partial") && !f.contains(".tmp"), "a partial file reached the remote: {}", f);
