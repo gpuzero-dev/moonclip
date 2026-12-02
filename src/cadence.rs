@@ -227,6 +227,13 @@ impl Cadence {
         self.state.lock().unwrap().writing_since = Some(at);
     }
 
+    /// A save has started being written, and is done when the guard drops:
+    /// whichever way the save ends, its time is counted (GPU-568).
+    pub(crate) fn busy_from(&self, at: Instant) -> Busy<'_> {
+        self.writing(at);
+        Busy(self)
+    }
+
     /// The save being written is done.
     pub(crate) fn written(&self, at: Instant) {
         let mut s = self.state.lock().unwrap();
@@ -283,6 +290,15 @@ impl Cadence {
                 human(base)
             );
         }
+    }
+}
+
+/// A save being written; see [`Cadence::busy_from`].
+pub(crate) struct Busy<'a>(&'a Cadence);
+
+impl Drop for Busy<'_> {
+    fn drop(&mut self) {
+        self.0.written(Instant::now());
     }
 }
 

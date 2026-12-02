@@ -3425,6 +3425,67 @@ fn a_window_of_cheap_saves_takes_many_and_keeps_the_last_window() {
     }
 }
 
+/// GPU-568: the writer's busy time is the whole save, the manifest's record
+/// and its fsync included, because that is what the next save waits for. Timed
+/// to the last byte of the pack instead, a tiny state on a slow-to-sync disk
+/// read as cheap, the cadence came down to a save at every step, and the
+/// training loop spent most of its time blocked on the previous save: 2.5 ms
+/// a step against 0.33 measured from Ravex on Windows.
+#[test]
+fn the_loop_is_not_left_waiting_on_cheap_saves() {
+    let dir = tempfile::tempdir().unwrap();
+    let storage: Arc<dyn StorageBackend> = Arc::new(LocalStorage::new(dir.path()).unwrap());
+    let coord = Coordinator::new(storage, CoordinatorConfig {
+        compression: CompressionAlgo::Zstd { level: 1 },
+        retention: RetentionPolicy {
+            full_snapshot_every_steps: 10_000,
+            max_deltas_per_full: 10_000,
+            window_steps: Some(100),
+            ..Default::default()
+        },
+        ..Default::default()
+    }).unwrap();
+    // A step of a tiny model: spun, not slept, since a sleep on Windows
+    // lasts a clock tick of 1 to 15 ms whatever it is asked for.
+    let step_time = Duration::from_micros(200);
+    // Incompressible bytes of which one changes a step, so deltas pay and no
+    // bound on bytes holds the cadence up: only the time measured does.
+    let mut x = 0x9E37_79B9_7F4A_7C15u64;
+    let mut data: Vec<u8> =
+        (0..1 << 12).map(|_| { x ^= x << 13; x ^= x >> 7; x ^= x << 17; x as u8 }).collect();
+    let (mut waited, mut wall) = (Duration::ZERO, Duration::ZERO);
+    for step in 1..=2000u64 {
+        let start = std::time::Instant::now();
+        while start.elapsed() < step_time {
+            std::hint::spin_loop();
+        }
+        if coord.wants(step) {
+            let saving = std::time::Instant::now();
+            data[0] = step as u8;
+            coord.save(step, vec![TensorData {
+                name: "w".into(), shape: vec![data.len()], dtype: "uint8".into(), data: data.clone(),
+            }], HashMap::new()).unwrap();
+            if step > 1000 {
+                waited += saving.elapsed();
+            }
+        }
+        if step > 1000 {
+            wall += start.elapsed();
+        }
+    }
+    coord.flush().unwrap();
+    // Measured over the second half, once the cadence has settled: 1-17%
+    // with the fix, 96% without. Not BUSY_SHARE itself: a timing on a box
+    // other tests are loading crossed it once, and the bug is far past it.
+    let share = waited.as_secs_f64() / wall.as_secs_f64();
+    assert!(
+        share < 0.75,
+        "the loop waited on saves {:.0}% of its time, a save every {:?} steps",
+        100.0 * share,
+        coord.cadence()
+    );
+}
+
 /// GPU-517: when the first delta weighs a full, the store goes on with fulls.
 #[test]
 fn a_window_whose_deltas_weigh_fulls_saves_fulls() {

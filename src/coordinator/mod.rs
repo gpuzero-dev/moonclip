@@ -825,9 +825,13 @@ impl Core {
         // merge has already claimed is not picked up at all — this save writes
         // a full snapshot instead, which costs bytes for one step and cannot
         // end up as a delta against something that no longer exists.
-        if let Some(ref cadence) = self.cadence {
-            cadence.writing(save_started);
-        }
+        // Busy until this function returns, by any road: the manifest's record,
+        // retention and the unlinks after the pack are what the next save
+        // waits for too. Stopped at the pack's last byte, a small state on a
+        // disk slow to sync read as a third of what it cost, and the cadence
+        // came down to a save at every step with the loop blocked on it
+        // (GPU-568).
+        let _busy = self.cadence.as_ref().map(|cadence| cadence.busy_from(save_started));
         let mut manifest = self.lock_manifest();
         // Before the base is chosen: a base from the history this save leaves
         // behind would be dropped with it.
@@ -860,11 +864,7 @@ impl Core {
             created_at,
             metadata: metadata.clone(),
         };
-        let written = self.save_rank_tensors(snap_id, &snap_dir, &base_snap, tensors, &context);
-        if let Some(ref cadence) = self.cadence {
-            cadence.written(Instant::now());
-        }
-        let rank_entry = written?;
+        let rank_entry = self.save_rank_tensors(snap_id, &snap_dir, &base_snap, tensors, &context)?;
         if let Some(ref cadence) = self.cadence {
             match base_snap.as_ref().and_then(|b| b.ranks.get(&self.config.rank)) {
                 Some(base) => cadence.delta_written(rank_entry.total_compressed, base.total_compressed),
