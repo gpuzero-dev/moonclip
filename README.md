@@ -220,7 +220,7 @@ the code could see. A single process needs no configuration.
 
 | | |
 |---|---|
-| `MOONCLIP_THREADS` | Size of Moonclip's own thread pool. Default: the cores divided by `LOCAL_WORLD_SIZE`, so that the ranks on one node share the machine instead of each claiming all of it. |
+| `MOONCLIP_THREADS` | Size of Moonclip's own thread pool. Default: the cores divided by `LOCAL_WORLD_SIZE`, so that the ranks on one node share the machine instead of each claiming all of it, and at most 4: past that a save gets no faster and the CPU it spends is taken from the training (GPU-571). |
 | `MOONCLIP_PROFILE=1` | A per-phase breakdown of each save on stderr, and a line whenever a save waited for the previous one. |
 | `MOONCLIP_FSYNC=0` | Skips the `fsync` before a pack is renamed into place. Faster, but a power loss mid-save can leave a pack of the right length full of zeros that the manifest vouches for. |
 | `MOONCLIP_NO_PINNED_STAGING=1` | Copies GPU tensors through ordinary memory instead of pinned buffers, for a box where host RAM is the constraint. |

@@ -1,5 +1,18 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- **The thread pool takes at most four threads unless `MOONCLIP_THREADS` says
+  otherwise (GPU-571).** It took the node's cores divided by
+  `LOCAL_WORLD_SIZE`: sixteen on a sixteen-core node with one rank. A save is
+  no faster past four (0.73 s against 0.69 s for 512 MB, 4.90 s against
+  4.60 s for 2 GB), and the extra threads spent twice the CPU, taken from the
+  training: a step overlapping a background save, beside a dataloader of 14
+  processes on 16 cores, took 74-76 ms with eight or sixteen threads and
+  71 ms with four, as with no save at all.
+
 ## 0.4.6 — 2026-12-03
 
 ### Fixed

@@ -22,6 +22,17 @@
 //! inside this crate at all. Sizing the pool correctly is worth doing because
 //! it is correct, and claiming any throughput for it would be inventing a
 //! result the measurements refused to give.
+//!
+//! **And no more than [`MAX_DEFAULT_THREADS`] unless asked (GPU-571).** The
+//! share of the node turned out to be too much on its own. A save does not
+//! get faster past four threads - 512 MB in RAM: 1.31 s on one, 0.73 s on
+//! four, 0.69 s on sixteen; 2 GB on disk: 4.90 s on four, 4.60 s on sixteen -
+//! because part of it is one pass after another that no thread count shortens.
+//! What the extra threads do is spend CPU: 2.1 against 4.0 CPU-seconds for the
+//! same 512 MB save, 9.8 against 17.7 for 2 GB, mostly in workers waiting for
+//! work. That CPU is the training's: with a dataloader of 14 processes on 16
+//! cores, a step that overlaps a background save took 71 ms with four threads,
+//! as with no save at all, and 74-76 ms with eight or sixteen.
 
 use std::sync::OnceLock;
 
@@ -40,14 +51,20 @@ const THREADS_VAR: &str = "MOONCLIP_THREADS";
 /// single-rank store — so it says nothing about how many processes are here.
 const LOCAL_WORLD_VAR: &str = "LOCAL_WORLD_SIZE";
 
+/// The most threads the pool takes when nobody says otherwise (GPU-571): past
+/// it a save gets no faster and the CPU it spends is taken from the training.
+/// See the module documentation for the measurement.
+const MAX_DEFAULT_THREADS: usize = 4;
+
 /// The size the pool should have, given what the machine and the environment
 /// say. Pure, so the policy can be tested without touching a global.
 ///
-/// `explicit` (from `MOONCLIP_THREADS`) wins outright: someone who sets it
-/// knows something about the box that this crate cannot see. Otherwise the
-/// cores are split evenly between the processes sharing the node, which is the
-/// quota each of them would get anyway once they started competing — the
-/// difference is that they no longer pay the scheduler to discover it.
+/// `explicit` (from `MOONCLIP_THREADS`) wins outright, upwards too: someone
+/// who sets it knows something about the box that this crate cannot see.
+/// Otherwise the cores are split evenly between the processes sharing the
+/// node, which is the quota each of them would get anyway once they started
+/// competing — the difference is that they no longer pay the scheduler to
+/// discover it — and the share is capped at [`MAX_DEFAULT_THREADS`].
 pub fn desired_threads(
     cores: usize,
     local_world_size: Option<usize>,
@@ -57,7 +74,7 @@ pub fn desired_threads(
         return threads.max(1);
     }
     let share = local_world_size.unwrap_or(1).max(1);
-    (cores.max(1) / share).max(1)
+    (cores.max(1) / share).clamp(1, MAX_DEFAULT_THREADS)
 }
 
 fn positive_env(name: &str) -> Option<usize> {
@@ -132,8 +149,17 @@ mod tests {
     /// The size is a per-process quota, not the whole machine.
     #[test]
     fn the_cores_are_split_between_the_processes_on_the_node() {
-        assert_eq!(desired_threads(128, Some(8), None), 16);
-        assert_eq!(desired_threads(128, None, None), 128);
+        assert_eq!(desired_threads(8, Some(4), None), 2);
+        assert_eq!(desired_threads(3, None, None), 3);
+    }
+
+    /// A share larger than four buys no speed and costs the training CPU
+    /// (GPU-571), so a big node with few ranks still gets four.
+    #[test]
+    fn the_share_is_capped_unless_asked() {
+        assert_eq!(desired_threads(128, Some(8), None), MAX_DEFAULT_THREADS);
+        assert_eq!(desired_threads(128, None, None), MAX_DEFAULT_THREADS);
+        assert_eq!(desired_threads(128, None, Some(32)), 32);
     }
 
     /// `MOONCLIP_THREADS` is the escape hatch, so it has to beat the division —
