@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.4.6 — 2026-12-03
+
+### Fixed
+
+- **The save cadence counts the whole save (GPU-568).** The writer's time
+  stopped before the manifest record was written. With a small state that
+  record is most of a save, so the cadence fell to a save at every step and
+  the training loop waited 96% of its time.
+
 ## 0.4.5 — 2026-12-01
 
 ### Fixed
