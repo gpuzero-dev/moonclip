@@ -3502,6 +3502,28 @@ fn a_window_whose_deltas_weigh_fulls_saves_fulls() {
     assert!(coord.core.retained_base.lock().unwrap().is_none());
 }
 
+/// GPU-583: the delta that is weighed and found to weigh a full does not
+/// stay in the store as a delta: its step is written again as a full, and
+/// every step saved is still there and loads as it was saved.
+#[test]
+fn the_weighed_delta_that_weighs_a_full_is_written_as_a_full() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = |step: u64| {
+        let mut x = step.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+        (0..1 << 15).map(|_| { x ^= x << 13; x ^= x >> 7; x ^= x << 17; x as u8 }).collect::<Vec<u8>>()
+    };
+    let (coord, saved) = offer_window(dir.path(), 3, 1..=6, Duration::from_millis(5), data);
+    assert!(saved.len() >= 2, "{saved:?}");
+    let snaps = coord.list_snapshots();
+    for s in &snaps {
+        assert!(!s.is_delta, "step {} stayed a delta", s.step);
+        assert_eq!(coord.load(s.id).unwrap()["w"], data(s.step), "step {} came back wrong", s.step);
+    }
+    let kept: Vec<u64> = snaps.iter().map(|s| s.step).collect();
+    assert_eq!(kept, saved, "a checkpoint went missing");
+    assert!(!coord.core.cadence.as_ref().unwrap().weighs_next_delta());
+}
+
 #[test]
 fn a_window_is_refused_on_a_multi_rank_store() {
     let dir = tempfile::tempdir().unwrap();

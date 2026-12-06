@@ -864,10 +864,29 @@ impl Core {
             created_at,
             metadata: metadata.clone(),
         };
-        let rank_entry = self.save_rank_tensors(snap_id, &snap_dir, &base_snap, tensors, &context)?;
+        // The first delta a cadence weighs keeps the state it was made from:
+        // if it weighs a full's worth, the step is written again as a full and
+        // the delta thrown away, rather than left in the store holding its
+        // base on disk for nothing (GPU-583). The caller handed over the whole
+        // state, so keeping it costs no memory beyond what this save began
+        // with; it only stops it shrinking batch by batch.
+        let trial = base_snap.is_some() && self.cadence.as_ref().is_some_and(|c| c.weighs_next_delta());
+        let (mut rank_entry, kept) =
+            self.save_rank_tensors(snap_id, &snap_dir, &base_snap, tensors, trial, &context)?;
+        let mut base_snap = base_snap;
         if let Some(ref cadence) = self.cadence {
             match base_snap.as_ref().and_then(|b| b.ranks.get(&self.config.rank)) {
-                Some(base) => cadence.delta_written(rank_entry.total_compressed, base.total_compressed),
+                Some(base) => {
+                    let delta = rank_entry.total_compressed;
+                    if cadence.delta_written(delta, base.total_compressed) {
+                        let tensors = kept.expect("a weighed delta keeps its state");
+                        base_snap = None;
+                        rank_entry = self
+                            .save_rank_tensors(snap_id, &snap_dir, &None, tensors, false, &context)?
+                            .0;
+                        cadence.delta_replaced(delta, rank_entry.total_compressed);
+                    }
+                }
                 None => cadence.full_written(rank_entry.total_compressed),
             }
         }
@@ -1028,8 +1047,8 @@ impl Core {
             created_at: snap.created_at,
             metadata: snap.metadata.clone(),
         };
-        let rank_entry =
-            self.save_rank_tensors(snap_id, &snap_dir, &base_snap, tensors, &context)?;
+        let (rank_entry, _) =
+            self.save_rank_tensors(snap_id, &snap_dir, &base_snap, tensors, false, &context)?;
 
         // **This rank writes its pack and stops there.**
         //
@@ -1873,8 +1892,9 @@ impl Core {
         snap_dir: &str,
         base_snap: &Option<Snapshot>,
         tensors: Vec<TensorData>,
+        keep: bool,
         context: &SnapshotContext,
-    ) -> Result<RankEntry> {
+    ) -> Result<(RankEntry, Option<Vec<TensorData>>)> {
         // ── 1. Build lazy base cache (no upfront disk read) ──────────
         let base_cache = self.build_base_cache(base_snap);
 
@@ -1904,9 +1924,10 @@ impl Core {
         // several names; store them once and point the rest at the copy.
         let dedup = tensor::dedup_plan(&tensors);
         // An alias's bytes are never read again: its entry takes everything
-        // from the tensor that is stored. Freed now rather than at the end.
+        // from the tensor that is stored. Freed now rather than at the end,
+        // unless the state is kept to be written again as a full.
         for (t, alias) in tensors.iter_mut().zip(&dedup) {
-            if alias.is_some() {
+            if alias.is_some() && !keep {
                 t.data = Vec::new();
             }
         }
@@ -1959,9 +1980,11 @@ impl Core {
                     // A full snapshot's bytes are exactly what the next delta
                     // needs as a base, so those are moved, not freed; see
                     // `retainable` for which ones qualify.
-                    let bytes = std::mem::take(&mut tensors[i].data);
-                    if retain && retainable(&pt.entry) {
-                        retained.insert(pt.entry.name.clone(), bytes);
+                    if !keep {
+                        let bytes = std::mem::take(&mut tensors[i].data);
+                        if retain && retainable(&pt.entry) {
+                            retained.insert(pt.entry.name.clone(), bytes);
+                        }
                     }
                     processed.push(pt);
                 }
@@ -2055,9 +2078,8 @@ impl Core {
         if retain {
             self.retain_base(snap_id, retained);
         }
-        drop(tensors);
-
-        Ok(rank_entry.expect("set by the pack write, which succeeded"))
+        let entry = rank_entry.expect("set by the pack write, which succeeded");
+        Ok((entry, keep.then_some(tensors)))
     }
 
     /// Build a lazy BaseCache referring to the base snapshot.

@@ -263,9 +263,17 @@ impl Cadence {
         s.stored += 1;
     }
 
+    /// Whether the next delta is the one that gets weighed, whose step is
+    /// written again as a full if it weighs too much.
+    pub(crate) fn weighs_next_delta(&self) -> bool {
+        self.state.lock().unwrap().deltas == Deltas::Unknown
+    }
+
     /// A delta of `delta` compressed bytes was written against a base of
     /// `base`. Only the first one is weighed; see the module documentation.
-    pub(crate) fn delta_written(&self, delta: u64, base: u64) {
+    /// True when it weighs a full's worth and its step is to be written again
+    /// as a full, with [`Cadence::delta_replaced`] after (GPU-583).
+    pub(crate) fn delta_written(&self, delta: u64, base: u64) -> bool {
         let mut s = self.state.lock().unwrap();
         s.bytes += delta;
         s.stored += 1;
@@ -273,23 +281,33 @@ impl Cadence {
             s.full = base;
         }
         if s.deltas != Deltas::Unknown || base == 0 {
-            return;
+            return false;
         }
         let share = delta as f64 / base as f64;
         if share < DELTA_WORTH {
             s.deltas = Deltas::Pay;
             s.rebase = true;
+            false
         } else {
             s.deltas = Deltas::DontPay;
             eprintln!(
                 "[Moonclip] A delta weighs {:.0}% of a full ({} against {}), so this store \
-                 saves fulls from here. Nothing is wrong: a full costs the same and needs \
-                 no base.",
+                 saves fulls from here, this step included. Nothing is wrong: a full costs \
+                 the same and needs no base.",
                 100.0 * share,
                 human(delta),
                 human(base)
             );
+            true
         }
+    }
+
+    /// The delta of `delta` bytes [`Cadence::delta_written`] weighed was
+    /// thrown away, and its step written as a full of `full` bytes.
+    pub(crate) fn delta_replaced(&self, delta: u64, full: u64) {
+        let mut s = self.state.lock().unwrap();
+        s.bytes = s.bytes - delta + full;
+        s.full = full;
     }
 }
 
@@ -475,16 +493,17 @@ mod tests {
     fn a_heavy_delta_means_fulls_and_a_light_one_a_rebase() {
         let heavy = Cadence::new(10, 1000);
         assert!(!heavy.wants_full() && !heavy.keeps_base());
-        heavy.delta_written(90, 100);
-        assert!(heavy.wants_full() && !heavy.keeps_base());
+        assert!(heavy.weighs_next_delta());
+        assert!(heavy.delta_written(90, 100), "the heavy one is written again as a full");
+        assert!(heavy.wants_full() && !heavy.keeps_base() && !heavy.weighs_next_delta());
 
         let light = Cadence::new(10, 1000);
-        light.delta_written(5, 100);
+        assert!(!light.delta_written(5, 100));
         assert!(light.wants_full() && light.keeps_base());
         light.full_written(100);
         assert!(!light.wants_full() && light.keeps_base());
         // Weighed once: a later heavy delta does not undo it.
-        light.delta_written(90, 100);
+        assert!(!light.delta_written(90, 100));
         assert!(!light.wants_full());
     }
 
