@@ -315,7 +315,7 @@ pub(crate) fn bytes_floor(window: u64, fulls: u64, bytes: u64, stored: u32, full
 }
 
 /// Bytes as a person reads them, for the log.
-fn human(bytes: u64) -> String {
+pub(crate) fn human(bytes: u64) -> String {
     const UNITS: [&str; 4] = ["B", "KiB", "MiB", "GiB"];
     let mut value = bytes as f64;
     let mut unit = 0;

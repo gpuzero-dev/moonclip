@@ -139,6 +139,14 @@ every step, a sync every 100 steps of a small model is in the order of 200
 against how much a lost machine costs. The syncs say nothing unless
 `MOONCLIP_LOG=debug`; failures are always printed.
 
+**A link that does not keep up** is said once, with its numbers: when a
+checkpoint takes longer to upload than the time between two, the bucket
+falls further behind at every one, and a lost machine resumes from an older
+step than the run believes. Fewer checkpoints or a faster link fix it. At the
+end, a last sync with more than a few hundred MB to send says how much and,
+at the speed last measured, how long, so a node idle while it uploads does
+not read as stuck.
+
 `restore_from_remote()` brings a store with an empty local directory back from
 the bucket.
 

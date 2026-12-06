@@ -127,6 +127,14 @@ pub(crate) const IN_FLIGHT_BYTES: u64 = 1 << 30;
 /// the only file whose arrival changes what the destination claims to hold.
 const MANIFEST: &str = "manifest.json";
 
+/// Below this, what the last sync still has to send is not worth a line: it
+/// goes up in seconds on any link (GPU-578).
+const PENDING_WORTH_SAYING: u64 = 256 << 20;
+
+/// A checkpoint upload under way for less than this when the last sync is
+/// asked for is not worth a line either.
+const WAIT_WORTH_SAYING: Duration = Duration::from_secs(10);
+
 enum SyncCommand {
     /// The periodic sync: a point the remote can resume from (GPU-422). See
     /// [`sync_checkpoint`].
@@ -167,10 +175,25 @@ pub struct RemoteSyncer {
 
 /// When the checkpoint sync under way started, and how long the last one
 /// took (GPU-517).
+///
+/// And how fast the link is, against how often a checkpoint is asked for
+/// (GPU-578): on 2026-12-04 a node sent 9.3 GiB checkpoints at ~9.5 MB/s, 17
+/// minutes each, one every 11 minutes. The bucket fell further behind at
+/// every one, a stop then sat idle on a paid GPU sending the queue, and
+/// nothing said so.
 #[derive(Debug, Default)]
 struct UploadClock {
     started: Option<Instant>,
     last: Option<Duration>,
+    /// When the last checkpoint sync was asked for, and the time between the
+    /// last two asks: how long the bucket has for each checkpoint.
+    asked: Option<Instant>,
+    between: Option<Duration>,
+    /// Bytes a second the last checkpoint sync that sent something went at.
+    rate: Option<f64>,
+    /// Whether the bucket has been said to fall behind: once a run is
+    /// enough, and a line at every checkpoint would bury the job's own.
+    warned: bool,
 }
 
 impl RemoteSyncer {
@@ -237,9 +260,28 @@ impl RemoteSyncer {
                                 sync_checkpoint(&local, &remote, &deletes, &remote_steps_worker)
                             }));
                             {
+                                let took = started.elapsed();
+                                let sent = match &outcome {
+                                    Ok(Ok(copied)) => copied.bytes,
+                                    _ => 0,
+                                };
                                 let mut clock = upload_worker.lock().unwrap();
                                 clock.started = None;
-                                clock.last = Some(started.elapsed());
+                                clock.last = Some(took);
+                                if sent > 0 && !took.is_zero() {
+                                    clock.rate = Some(sent as f64 / took.as_secs_f64());
+                                }
+                                if !clock.warned {
+                                    let held = remote_steps_worker
+                                        .lock()
+                                        .unwrap()
+                                        .as_ref()
+                                        .and_then(|steps| steps.iter().max().copied());
+                                    if let Some(line) = falling_behind(took, sent, clock.between, held) {
+                                        clock.warned = true;
+                                        eprintln!("{line}");
+                                    }
+                                }
                             }
                             match outcome {
                                 Ok(Ok(copied)) => copied.log("snapshots"),
@@ -257,9 +299,18 @@ impl RemoteSyncer {
                             // outcome, so a panic becomes that outcome rather
                             // than a dropped sender the caller has to infer
                             // something from.
+                            let rate = upload_worker.lock().unwrap().rate;
+                            let began = Instant::now();
+                            let announced = announce_pending(&local, &remote, rate);
                             let outcome = catch_unwind(AssertUnwindSafe(|| {
                                 sync_all(&local, &remote, &deletes, &remote_steps_worker)
                             }));
+                            if announced && matches!(outcome, Ok(Ok(()))) {
+                                eprintln!(
+                                    "[Moonclip sync] The bucket has the whole store, after {}.",
+                                    clock_time(began.elapsed())
+                                );
+                            }
                             let outcome = match outcome {
                                 Ok(Ok(())) => None,
                                 Ok(Err(e)) => Some(e.to_string()),
@@ -306,11 +357,28 @@ impl RemoteSyncer {
     /// Queue a checkpoint sync now, whatever the count of saves: a store
     /// with a window syncs at each checkpoint (GPU-517). Returns at once.
     pub fn checkpoint(&self) {
+        self.asked();
         if let Some(ref tx) = self.sender {
             if tx.lock().unwrap().send(SyncCommand::Checkpoint).is_err() {
                 self.dead.store(true, std::sync::atomic::Ordering::Relaxed);
             }
         }
+    }
+
+    /// A checkpoint sync is being asked for: the time since the last ask is
+    /// how long the bucket has for each one (GPU-578).
+    fn asked(&self) {
+        let now = Instant::now();
+        let mut clock = self.upload.lock().unwrap();
+        if let Some(before) = clock.asked.replace(now) {
+            clock.between = Some(now.saturating_duration_since(before));
+        }
+    }
+
+    /// Whether the bucket has been said to fall behind the checkpoints.
+    #[cfg(test)]
+    pub(crate) fn warned(&self) -> bool {
+        self.upload.lock().unwrap().warned
     }
 
     /// The newest step a resume from the remote would find: the newest the
@@ -353,6 +421,7 @@ impl RemoteSyncer {
             + 1;
 
         if count % self.sync_every == 0 {
+            self.asked();
             if let Some(ref tx) = self.sender {
                 let tx = tx.lock().unwrap();
                 // A point the remote can resume from, and its manifest
@@ -430,6 +499,17 @@ impl RemoteSyncer {
         let Some(ref tx) = self.sender else {
             return Ok(()); // already shut down; nothing left to push
         };
+
+        // The last sync runs after the checkpoint upload under way, on the
+        // same thread, and the wait is otherwise a silent idle node (GPU-578).
+        let going = self.upload.lock().unwrap().started.map(|since| since.elapsed());
+        if let Some(going) = going.filter(|going| *going >= WAIT_WORTH_SAYING) {
+            eprintln!(
+                "[Moonclip sync] Waiting for the checkpoint upload under way ({} so far) \
+                 before the last sync to the bucket.",
+                clock_time(going)
+            );
+        }
 
         let (reply_tx, reply_rx) = mpsc::channel();
         if tx
@@ -655,6 +735,7 @@ fn sync_checkpoint(
             continue;
         }
         let (synced, vanished) = copy_files(local, remote, &wanted, TRANSFERS, IN_FLIGHT_BYTES)?;
+        copied.bytes += wanted.iter().filter_map(|(_, size)| *size).sum::<u64>();
         copied.synced += synced;
         copied.vanished += vanished;
         // What the remote holds now, asked of the remote: a copy that did not
@@ -897,6 +978,7 @@ pub(crate) fn copy_absent(
         synced,
         skipped,
         vanished,
+        bytes: 0,
     })
 }
 
@@ -1033,6 +1115,9 @@ pub(crate) struct Copied {
     synced: u64,
     skipped: u64,
     vanished: u64,
+    /// Bytes of the files a checkpoint sync set out to copy, by the sizes the
+    /// local listing gave (GPU-578): what the link carried. Zero elsewhere.
+    bytes: u64,
 }
 
 impl Copied {
@@ -1053,6 +1138,95 @@ impl Copied {
                 self.synced, self.skipped, self.vanished, prefix
             );
         }
+    }
+}
+
+/// The line that says the bucket cannot carry a checkpoint in the time
+/// between two (GPU-578), or None while it can, or nothing was measured.
+///
+/// `took` and `sent` are the last checkpoint sync's time and bytes, `between`
+/// the time between the last two asks for one, `held` the newest step the
+/// bucket's manifest names. Said, not acted on: the checkpoints are the
+/// caller's (`window_steps`), and between two the cadence already spaces the
+/// saves out to what the upload leaves room for ([`crate::cadence`]). What
+/// is left is a link that cannot carry even one checkpoint a window, which
+/// only fewer checkpoints or a faster link fix - the caller's to choose.
+fn falling_behind(
+    took: Duration,
+    sent: u64,
+    between: Option<Duration>,
+    held: Option<u64>,
+) -> Option<String> {
+    let between = between?;
+    if sent == 0 || took <= between {
+        return None;
+    }
+    let rate = sent as f64 / took.as_secs_f64();
+    let held = match held {
+        Some(step) => format!("it holds step {step}"),
+        None => "it holds no checkpoint yet".to_string(),
+    };
+    Some(format!(
+        "[Moonclip sync] The link to the bucket does not keep up: the last checkpoint took {} \
+         to upload ({} at {:.1} MB/s), and one is saved every {}. Each upload waits for the \
+         one before, so the bucket falls further behind at every checkpoint; {held}. A \
+         machine lost now resumes from there, and a stop waits for the queue. Fewer \
+         checkpoints, or a faster link to the bucket, fix it.",
+        clock_time(took),
+        crate::cadence::human(sent),
+        rate / 1e6,
+        clock_time(between)
+    ))
+}
+
+/// Say, before the last sync, what the bucket still lacks and how long it
+/// should take, when that is enough to be waited for (GPU-578): a node idle
+/// for minutes at the end of a run, sending its queue, read as one stuck.
+/// Whether it said anything. A listing that fails says nothing: the sync
+/// itself reports its errors.
+fn announce_pending(
+    local: &Arc<dyn StorageBackend>,
+    remote: &Arc<dyn StorageBackend>,
+    rate: Option<f64>,
+) -> bool {
+    let Ok(files) = local.list_sized("") else {
+        return false;
+    };
+    let Ok(there) = remote.list("") else {
+        return false;
+    };
+    let there: HashSet<String> = there.into_iter().collect();
+    let (count, bytes) = files
+        .iter()
+        .filter(|(file, _)| !file.starts_with(manifest_io::JOURNAL_DIR) && !there.contains(file))
+        .fold((0u64, 0u64), |(count, bytes), (_, size)| (count + 1, bytes + size.unwrap_or(0)));
+    if bytes < PENDING_WORTH_SAYING {
+        return false;
+    }
+    let eta = match rate.filter(|rate| *rate > 0.0) {
+        Some(rate) => format!(
+            "; at the {:.1} MB/s the last checkpoint went up at, about {}",
+            rate / 1e6,
+            clock_time(Duration::from_secs_f64(bytes as f64 / rate))
+        ),
+        None => String::new(),
+    };
+    eprintln!(
+        "[Moonclip sync] Sending {} in {count} files to the bucket before the store closes{eta}.",
+        crate::cadence::human(bytes)
+    );
+    true
+}
+
+/// A duration as a person reads it in a log line: "1h 2m", "17m 3s", "4.2s".
+fn clock_time(d: Duration) -> String {
+    let secs = d.as_secs();
+    if secs >= 3600 {
+        format!("{}h {}m", secs / 3600, secs % 3600 / 60)
+    } else if secs >= 60 {
+        format!("{}m {}s", secs / 60, secs % 60)
+    } else {
+        format!("{:.1}s", d.as_secs_f64())
     }
 }
 
@@ -1449,6 +1623,82 @@ mod tests {
             let still_named = manifest.snapshots.iter().any(|s| data_files(s).contains(file));
             assert_eq!(there.contains(file), still_named, "{file}");
         }
+    }
+
+    /// GPU-578: the line names the numbers a person needs - how long a
+    /// checkpoint takes to go up, at what speed, how often one comes, and
+    /// where the bucket is - and stays silent while the link keeps up.
+    #[test]
+    fn a_link_slower_than_the_checkpoints_is_said_with_its_numbers() {
+        let ten_gib = 10u64 << 30;
+        let line = falling_behind(
+            Duration::from_secs(1023),
+            ten_gib,
+            Some(Duration::from_secs(660)),
+            Some(200),
+        )
+        .unwrap();
+        for part in ["17m 3s", "10.0 GiB", "10.5 MB/s", "11m 0s", "step 200"] {
+            assert!(line.contains(part), "{part} missing from: {line}");
+        }
+        let in_time = Duration::from_secs(600);
+        assert!(falling_behind(in_time, ten_gib, Some(Duration::from_secs(660)), Some(200)).is_none());
+        let late = Duration::from_secs(700);
+        assert!(falling_behind(late, ten_gib, None, None).is_none(), "one ask is no interval");
+        assert!(falling_behind(late, 0, Some(in_time), None).is_none(), "nothing sent, nothing measured");
+    }
+
+    /// A remote that takes `delay` over every write: a slow link.
+    struct SlowRemote {
+        inner: Arc<dyn StorageBackend>,
+        delay: Duration,
+    }
+
+    impl StorageBackend for SlowRemote {
+        fn put(&self, rel_path: &str, data: &[u8]) -> Result<()> {
+            thread::sleep(self.delay);
+            self.inner.put(rel_path, data)
+        }
+        fn put_exact(&self, rel_path: &str, data: &[u8]) -> Result<()> {
+            thread::sleep(self.delay);
+            self.inner.put_exact(rel_path, data)
+        }
+        fn get(&self, rel_path: &str) -> Result<Vec<u8>> {
+            self.inner.get(rel_path)
+        }
+        fn exists(&self, rel_path: &str) -> Result<bool> {
+            self.inner.exists(rel_path)
+        }
+        fn delete(&self, rel_path: &str) -> Result<()> {
+            self.inner.delete(rel_path)
+        }
+        fn list(&self, prefix: &str) -> Result<Vec<String>> {
+            self.inner.list(prefix)
+        }
+    }
+
+    /// The syncer `checkpoint` asks with two asks `apart`, against a remote
+    /// whose every write takes `delay`; whether it said the bucket falls
+    /// behind.
+    fn warned_with(delay: Duration, apart: Duration) -> bool {
+        let (_a, _b, local, inner) = two_stores();
+        saved(&local, &[1, 2, 3, 4]);
+        let remote: Arc<dyn StorageBackend> = Arc::new(SlowRemote { inner, delay });
+        let config = RemoteSyncConfig { sync_every_n_saves: 0 };
+        let mut syncer = RemoteSyncer::new(Arc::clone(&local), remote, config, nothing_deleted());
+        syncer.checkpoint();
+        thread::sleep(apart);
+        syncer.checkpoint();
+        syncer.shutdown();
+        syncer.warned()
+    }
+
+    /// GPU-578: checkpoints asked for faster than the remote takes one are
+    /// said; a remote that keeps up is not.
+    #[test]
+    fn a_bucket_slower_than_the_checkpoints_is_said() {
+        assert!(warned_with(Duration::from_millis(100), Duration::from_millis(10)));
+        assert!(!warned_with(Duration::ZERO, Duration::from_millis(500)));
     }
 
     /// A remote that tells the writes `copy_files` makes (`put_exact`) from
@@ -2032,11 +2282,11 @@ mod tests {
 
         src.put("metrics/x/000000.jsonl", b"{}\n").unwrap();
         let first = sync_prefix(&src, &dst, "metrics/x").unwrap();
-        assert_eq!(first, Copied { synced: 1, skipped: 0, vanished: 0 });
+        assert_eq!(first, Copied { synced: 1, skipped: 0, vanished: 0, bytes: 0 });
 
         src.put("metrics/x/000001.jsonl", b"{}\n").unwrap();
         let second = sync_prefix(&src, &dst, "metrics/x").unwrap();
-        assert_eq!(second, Copied { synced: 1, skipped: 1, vanished: 0 });
+        assert_eq!(second, Copied { synced: 1, skipped: 1, vanished: 0, bytes: 0 });
     }
 
     /// A destination that counts the questions a sync asks it, and in its
@@ -2134,7 +2384,7 @@ mod tests {
 
         let copied = sync_prefix(&src, &to, "snapshots").unwrap();
 
-        assert_eq!(copied, Copied { synced: 15, skipped: 5, vanished: 0 });
+        assert_eq!(copied, Copied { synced: 15, skipped: 5, vanished: 0, bytes: 0 });
         assert_eq!(watched.exists_calls.load(Ordering::Relaxed), 0);
         assert_eq!(watched.list_calls.load(Ordering::Relaxed), 1);
         for i in 0..20 {
