@@ -1,5 +1,28 @@
 # Changelog
 
+## 0.4.8 — 2026-12-07
+
+### Added
+
+- **A link to the bucket that does not keep up says so, once, with its
+  numbers (GPU-578).** When a checkpoint takes longer to upload than the time
+  between two, the bucket falls further behind at every one and a lost
+  machine resumes from an older step than the run believes. The syncer now
+  measures each checkpoint's bytes and upload time and warns once per run:
+  MB/s, how long a checkpoint takes, how often one is saved, and which step
+  the bucket holds. At the end, a last sync waiting on an upload, or with
+  more than 256 MiB left to send, says what is left and how long it should
+  take, so a node idle while it uploads does not read as stuck.
+
+### Changed
+
+- **A trial delta that weighs as much as a full is written as a full
+  (GPU-583).** When the first delta a store writes costs more than
+  `DELTA_WORTH` of a full, the cadence already switched to fulls, but that delta
+  stayed in the store, and a fork from its step downloaded the full and the
+  delta: 17.5 GiB instead of 9.3 on deepseek-1b. That step is now written
+  again as a full while the state is still in memory, and the delta dropped.
+
 ## 0.4.7 — 2026-12-04
 
 ### Changed
