@@ -1,5 +1,19 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- **More calls release the GIL (GPU-615).** `pin`, `unpin`, `pinned_steps`,
+  `create_snapshot` and `finalize_snapshot` held it while they took the
+  manifest's lock, wrote it, or - finalizing - waited on the saves in flight
+  and on the readers of what retention deletes, up to 30 s. Every other
+  Python thread waited with them.
+- **`Bucket.put` takes any buffer of bytes, and `bytes` without a copy
+  (GPU-615).** It took its data as a list of bytes: `bytes` was copied before
+  the upload, and a `memoryview` copied an element at a time (0.68 s for
+  64 MiB, now 0.25 s).
+
 ## 0.4.13 — 2026-12-07
 
 ### Changed

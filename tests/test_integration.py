@@ -682,6 +682,12 @@ class TestBucket:
         with pytest.raises(ValueError, match="not an address"):
             Bucket("bucket", endpoint="not a url", access_key="AK", secret_key="SK")
 
+    def test_put_takes_bytes_not_text(self):
+        # Refused before anything is sent: the endpoint is not even reachable.
+        bucket = Bucket("bucket", endpoint="http://127.0.0.1:9", access_key="AK", secret_key="SK", timeout=1)
+        with pytest.raises(TypeError):
+            bucket.put("a", "text")
+
     def test_an_unreachable_bucket_is_an_os_error(self):
         bucket = Bucket("bucket", endpoint="http://127.0.0.1:9", access_key="AK", secret_key="SK", timeout=1)
         with pytest.raises(OSError):
@@ -703,6 +709,11 @@ def test_bucket_round_trip():
     bucket.put("a/b/two", b"22")
     assert bucket.get("a/one") == b"1"
     assert sorted(bucket.list("a/")) == ["a/b/two", "a/one"]
+    # Any buffer of bytes, not only `bytes` (GPU-615).
+    bucket.put("a/array", bytearray(b"333"))
+    bucket.put("a/view", memoryview(b"xx4444yy")[2:6])
+    assert bucket.get("a/array") == b"333"
+    assert bucket.get("a/view") == b"4444"
 
     def test_s3_config_accepted(self, tmp_path):
         """S3 config with local primary + remote sync should construct without error."""

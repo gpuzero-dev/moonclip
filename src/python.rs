@@ -559,9 +559,16 @@ impl MoonclipManager {
 
     /// Create a new snapshot (multi-rank: rank 0 only).
     #[pyo3(signature = (step, metadata = None))]
-    fn create_snapshot(&self, step: u64, metadata: Option<Bound<'_, PyDict>>) -> PyResult<String> {
+    fn create_snapshot(
+        &self,
+        py: Python<'_>,
+        step: u64,
+        metadata: Option<Bound<'_, PyDict>>,
+    ) -> PyResult<String> {
         let meta = extract_metadata(metadata)?;
-        let id = self.inner.create_snapshot(step, meta)?;
+        // Writes the manifest, behind its lock (GPU-615): a save holding it
+        // kept every Python thread waiting with this one.
+        let id = py.detach(|| self.inner.create_snapshot(step, meta))?;
         Ok(id.to_string())
     }
 
@@ -580,10 +587,13 @@ impl MoonclipManager {
     }
 
     /// Finalize a snapshot (multi-rank: rank 0 only).
-    fn finalize_snapshot(&self, snap_id: &str) -> PyResult<()> {
+    fn finalize_snapshot(&self, py: Python<'_>, snap_id: &str) -> PyResult<()> {
         let uuid = uuid::Uuid::parse_str(snap_id)
             .map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))?;
-        self.inner.finalize_snapshot(uuid)?;
+        // Waits for the saves in flight, applies retention and deletes what
+        // it drops, which waits up to 30 s on a reader of those files: all of
+        // it with the GIL released (GPU-615).
+        py.detach(|| self.inner.finalize_snapshot(uuid))?;
         Ok(())
     }
 
@@ -710,16 +720,19 @@ impl MoonclipManager {
         Ok(self.inner.sync_prefix(prefix)?)
     }
 
-    fn pin(&self, step: u64) -> PyResult<bool> {
-        Ok(self.inner.pin(step)?)
+    // These three take the manifest's lock, and the first two write it - on
+    // Windows retrying for up to 5 s while a reader holds it - so the GIL is
+    // released for them as for every other call that waits (GPU-615).
+    fn pin(&self, py: Python<'_>, step: u64) -> PyResult<bool> {
+        Ok(py.detach(|| self.inner.pin(step))?)
     }
 
-    fn unpin(&self, step: u64) -> PyResult<bool> {
-        Ok(self.inner.unpin(step)?)
+    fn unpin(&self, py: Python<'_>, step: u64) -> PyResult<bool> {
+        Ok(py.detach(|| self.inner.unpin(step))?)
     }
 
-    fn pinned_steps(&self) -> PyResult<Vec<u64>> {
-        Ok(self.inner.pinned_steps())
+    fn pinned_steps(&self, py: Python<'_>) -> PyResult<Vec<u64>> {
+        Ok(py.detach(|| self.inner.pinned_steps()))
     }
 }
 
@@ -798,9 +811,25 @@ impl Bucket {
         }
     }
 
-    /// Write the whole object.
-    fn put(&self, py: Python<'_>, path: &str, data: Vec<u8>) -> PyResult<()> {
-        py.detach(|| self.inner.put(path, &data))
+    /// Write the whole object: `bytes`, or anything with a buffer of bytes.
+    ///
+    /// `bytes` is sent as it is, never copied (GPU-615): it is immutable and
+    /// the caller holds it for the call, so nothing can change or free it
+    /// while the GIL is released. Taken as a `Vec`, a cache file of a few
+    /// hundred megabytes was a second copy held through the upload. Anything
+    /// else - a `bytearray`, a `memoryview` - is copied once from its buffer,
+    /// since a mutable one could change under the upload; a `memoryview` used
+    /// to be copied an element at a time.
+    fn put(&self, py: Python<'_>, path: &str, data: &Bound<'_, PyAny>) -> PyResult<()> {
+        let copied;
+        let bytes: &[u8] = match data.cast::<PyBytes>() {
+            Ok(b) => b.as_bytes(),
+            Err(_) => {
+                copied = pyo3::buffer::PyBuffer::<u8>::get(data)?.to_vec(py)?;
+                &copied
+            }
+        };
+        py.detach(|| self.inner.put(path, bytes))
             .map_err(|error| pyo3::exceptions::PyOSError::new_err(error.to_string()))
     }
 
