@@ -903,7 +903,7 @@ impl Core {
                         rank_entry = self
                             .save_rank_tensors(snap_id, &snap_dir, &None, tensors, false, &context)?
                             .0;
-                        cadence.delta_replaced(delta, rank_entry.total_compressed);
+                        cadence.delta_replaced(rank_entry.total_compressed);
                     }
                 }
                 None => cadence.full_written(rank_entry.total_compressed),

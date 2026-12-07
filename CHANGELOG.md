@@ -11,6 +11,12 @@
   the load refused it as unsafe. A float8 run (torchao, FSDP2) wrote
   checkpoints it could not read back. One list now makes both tables, and a
   test asks the extension which dtypes it stores.
+- **The cadence's byte count no longer underflows with `async_save`
+  (GPU-601).** A trial delta that weighed a full's worth was counted, then
+  taken back out when its step was rewritten as a full; a checkpoint step on
+  the training thread in between had already emptied the count, and the
+  subtraction panicked in a debug build and wrapped in a release one. The
+  delta is no longer counted, only the full that replaces it.
 
 ## 0.4.10 — 2026-12-07
 

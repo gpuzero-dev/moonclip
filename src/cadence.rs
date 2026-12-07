@@ -273,20 +273,27 @@ impl Cadence {
     /// `base`. Only the first one is weighed; see the module documentation.
     /// True when it weighs a full's worth and its step is to be written again
     /// as a full, with [`Cadence::delta_replaced`] after (GPU-583).
+    ///
+    /// A delta to be replaced is not counted in the window's bytes: only the
+    /// full that replaces it is, by `delta_replaced`. Counting it here and
+    /// taking it back there underflowed when the training thread closed the
+    /// window in between, which with `async_save` it can (GPU-601).
     pub(crate) fn delta_written(&self, delta: u64, base: u64) -> bool {
         let mut s = self.state.lock().unwrap();
-        s.bytes += delta;
-        s.stored += 1;
         if s.full == 0 {
             s.full = base;
         }
         if s.deltas != Deltas::Unknown || base == 0 {
+            s.bytes += delta;
+            s.stored += 1;
             return false;
         }
         let share = delta as f64 / base as f64;
         if share < DELTA_WORTH {
             s.deltas = Deltas::Pay;
             s.rebase = true;
+            s.bytes += delta;
+            s.stored += 1;
             false
         } else {
             s.deltas = Deltas::DontPay;
@@ -302,11 +309,13 @@ impl Cadence {
         }
     }
 
-    /// The delta of `delta` bytes [`Cadence::delta_written`] weighed was
-    /// thrown away, and its step written as a full of `full` bytes.
-    pub(crate) fn delta_replaced(&self, delta: u64, full: u64) {
+    /// The delta [`Cadence::delta_written`] weighed was thrown away, and its
+    /// step written as a full of `full` bytes: counted in the window it is
+    /// written in, whichever that is by now.
+    pub(crate) fn delta_replaced(&self, full: u64) {
         let mut s = self.state.lock().unwrap();
-        s.bytes = s.bytes - delta + full;
+        s.bytes += full;
+        s.stored += 1;
         s.full = full;
     }
 }
@@ -496,6 +505,11 @@ mod tests {
         assert!(heavy.weighs_next_delta());
         assert!(heavy.delta_written(90, 100), "the heavy one is written again as a full");
         assert!(heavy.wants_full() && !heavy.keeps_base() && !heavy.weighs_next_delta());
+        heavy.delta_replaced(100);
+        {
+            let s = heavy.state.lock().unwrap();
+            assert_eq!((s.bytes, s.stored, s.full), (100, 1, 100), "only the full is counted");
+        }
 
         let light = Cadence::new(10, 1000);
         assert!(!light.delta_written(5, 100));
@@ -505,6 +519,23 @@ mod tests {
         // Weighed once: a later heavy delta does not undo it.
         assert!(!light.delta_written(90, 100));
         assert!(!light.wants_full());
+    }
+
+    /// With `async_save` the writer weighs a delta on its own thread while the
+    /// training thread asks for the next step; a checkpoint step there closes
+    /// the window between `delta_written` and `delta_replaced`. Taking the
+    /// delta back out of a window that no longer holds it was `0 - delta`
+    /// (GPU-601).
+    #[test]
+    fn a_window_closed_between_weighing_and_replacing_does_not_underflow() {
+        let cadence = Cadence::new(10, 1000);
+        let t0 = Instant::now();
+        assert!(cadence.wants_at(10, None, t0), "the checkpoint opens the window");
+        assert!(cadence.delta_written(90, 100));
+        assert!(cadence.wants_at(20, None, t0 + Duration::from_secs(1)), "the next closes it");
+        cadence.delta_replaced(100);
+        let s = cadence.state.lock().unwrap();
+        assert_eq!((s.bytes, s.stored), (100, 1), "the full counts in the window it is written in");
     }
 
     /// Whatever the timings - steps of 0 to 50 ms, writes of nothing to two
