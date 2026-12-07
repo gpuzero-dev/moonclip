@@ -79,6 +79,9 @@ fn rebuild_from_packs(
 /// for orphans, which exist only after a crash.
 fn snapshot_data_is_intact(storage: &dyn StorageBackend, snapshot: &Snapshot) -> bool {
     for rank_entry in snapshot.ranks.values() {
+        // One handle per pack for every tensor checked in it (GPU-608). A
+        // pack that cannot be opened fails the first read below.
+        let reader = rank_entry.pack_file.as_ref().and_then(|pack| storage.open_ranged(pack).ok().flatten());
         for tensor in &rank_entry.tensors {
             // Skipped tensors and aliases store no bytes of their own; they
             // resolve through the base or through a sibling.
@@ -87,9 +90,13 @@ fn snapshot_data_is_intact(storage: &dyn StorageBackend, snapshot: &Snapshot) ->
             };
 
             let read = match (&rank_entry.pack_file, &tensor.filename) {
-                (Some(pack), _) => {
-                    storage.get_range(pack, tensor.offset, tensor.compressed_size as usize)
-                }
+                (Some(pack), _) => crate::storage::read_range(
+                    storage,
+                    reader.as_deref(),
+                    pack,
+                    tensor.offset,
+                    tensor.compressed_size as usize,
+                ),
                 (None, Some(file)) => storage.get(file),
                 (None, None) => return false,
             };

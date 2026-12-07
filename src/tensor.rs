@@ -49,6 +49,9 @@ pub struct BaseCache {
     pub storage: Arc<dyn StorageBackend>,
     /// Pack file of the base snapshot (None for legacy per-file storage).
     pub pack_file: Option<String>,
+    /// That pack, held open for the save's reads of it, where the backend
+    /// keeps a handle (GPU-608).
+    pub reader: Option<Box<dyn crate::storage::RangeReader>>,
     /// Tensor entries from the base snapshot, keyed by name.
     pub entries: HashMap<String, TensorEntry>,
     /// Compression algo of the base snapshot.
@@ -67,9 +70,13 @@ impl BaseCache {
     /// Read the compressed bytes for a tensor (full entry).
     fn read_compressed(&self, entry: &TensorEntry) -> Result<Option<Vec<u8>>> {
         if let Some(ref pack) = self.pack_file {
-            let data =
-                self.storage
-                    .get_range(pack, entry.offset, entry.compressed_size as usize)?;
+            let data = crate::storage::read_range(
+                self.storage.as_ref(),
+                self.reader.as_deref(),
+                pack,
+                entry.offset,
+                entry.compressed_size as usize,
+            )?;
             if data.len() == entry.compressed_size as usize {
                 return Ok(Some(data));
             }
@@ -104,7 +111,7 @@ impl BaseCache {
         }
         let window = (entry.compressed_size as usize).min(SAMPLE_WINDOW);
         let compressed = if let Some(ref pack) = self.pack_file {
-            self.storage.get_range(pack, entry.offset, window).ok()?
+            crate::storage::read_range(self.storage.as_ref(), self.reader.as_deref(), pack, entry.offset, window).ok()?
         } else {
             // Legacy per-file storage: read the file (cheap, page-cached).
             let filename = entry.filename.as_ref()?;
@@ -470,8 +477,9 @@ pub enum PackSource<'a> {
     /// The pack is already in memory, whole: every tensor is a slice of it.
     Whole(&'a [u8]),
     /// The pack is on storage and only part of it is wanted: each tensor is a
-    /// ranged read of its own span.
-    Ranged(&'a str),
+    /// ranged read of its own span, through the pack's handle when the
+    /// backend keeps one (GPU-608).
+    Ranged(&'a str, Option<&'a dyn crate::storage::RangeReader>),
     /// Legacy per-file storage, where each entry names its own file.
     PerFile,
 }
@@ -481,7 +489,7 @@ pub enum PackSource<'a> {
 #[derive(Clone)]
 pub enum OwnedPack {
     Whole(Arc<Vec<u8>>),
-    Ranged(Arc<str>),
+    Ranged(Arc<str>, Option<Arc<dyn crate::storage::RangeReader>>),
     PerFile,
 }
 
@@ -489,7 +497,7 @@ impl OwnedPack {
     pub fn as_source(&self) -> PackSource<'_> {
         match self {
             OwnedPack::Whole(bytes) => PackSource::Whole(bytes),
-            OwnedPack::Ranged(path) => PackSource::Ranged(path),
+            OwnedPack::Ranged(path, reader) => PackSource::Ranged(path, reader.as_deref()),
             OwnedPack::PerFile => PackSource::PerFile,
         }
     }
@@ -547,8 +555,9 @@ fn extract_compressed(
             // other than these bytes, and the legacy layout is the only
             // remaining place the tensor could be.
         }
-        PackSource::Ranged(path) => {
-            let data = storage.get_range(path, entry.offset, entry.compressed_size as usize)?;
+        PackSource::Ranged(path, reader) => {
+            let data =
+                crate::storage::read_range(storage, reader, path, entry.offset, entry.compressed_size as usize)?;
             if data.len() == entry.compressed_size as usize {
                 return Ok(data);
             }
@@ -864,6 +873,7 @@ mod tests {
         BaseCache {
             storage,
             pack_file: None,
+            reader: None,
             entries: entry_map,
             compression: compression.clone(),
             raw: None,
@@ -1609,6 +1619,7 @@ mod tests {
         let cache = BaseCache {
             storage: Arc::clone(&storage),
             pack_file: None,
+            reader: None,
             entries: HashMap::from([("w".to_string(), base_entry)]),
             compression: compression.clone(),
             raw: None,

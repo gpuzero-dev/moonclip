@@ -71,6 +71,14 @@ pub trait StorageBackend: Send + Sync {
         Ok(data[start..end].to_vec())
     }
 
+    /// The file at `rel_path`, opened once for many ranged reads, or `None`
+    /// for a backend where each is its own request anyway and `get_range`
+    /// serves them. Local storage opened the pack again for every tensor a
+    /// load read out of it, hundreds of opens per load (GPU-608).
+    fn open_ranged(&self, _rel_path: &str) -> Result<Option<Box<dyn RangeReader>>> {
+        Ok(None)
+    }
+
     /// Check if a path exists.
     fn exists(&self, rel_path: &str) -> Result<bool>;
 
@@ -323,6 +331,82 @@ fn held_open_elsewhere(_e: &std::io::Error) -> bool {
     false
 }
 
+/// One file open for ranged reads; see [`StorageBackend::open_ranged`].
+/// Shared by the threads of a load, so a read names its offset and moves no
+/// cursor anyone else relies on.
+pub trait RangeReader: Send + Sync {
+    /// Up to `len` bytes from `offset`, fewer where the file ends, as
+    /// [`StorageBackend::get_range`] reads them.
+    fn read_range(&self, offset: u64, len: usize) -> Result<Vec<u8>>;
+}
+
+/// Ranged reads of a pack in a source that may hold a handle on it: through
+/// the handle when there is one, by path otherwise.
+pub fn read_range(
+    storage: &dyn StorageBackend,
+    reader: Option<&dyn RangeReader>,
+    rel_path: &str,
+    offset: u64,
+    len: usize,
+) -> Result<Vec<u8>> {
+    match reader {
+        Some(reader) => reader.read_range(offset, len),
+        None => storage.get_range(rel_path, offset, len),
+    }
+}
+
+/// A local file held open; positional reads, so its threads share it.
+struct LocalRange {
+    file: std::fs::File,
+    len: u64,
+}
+
+impl RangeReader for LocalRange {
+    fn read_range(&self, offset: u64, len: usize) -> Result<Vec<u8>> {
+        // No more room than the file has left, as `get_range` (GPU-468).
+        let left = self.len.saturating_sub(offset);
+        let mut buf = vec![0u8; len.min(usize::try_from(left).unwrap_or(usize::MAX))];
+        let mut filled = 0;
+        while filled < buf.len() {
+            #[cfg(unix)]
+            let n = std::os::unix::fs::FileExt::read_at(&self.file, &mut buf[filled..], offset + filled as u64)?;
+            #[cfg(windows)]
+            let n = std::os::windows::fs::FileExt::seek_read(&self.file, &mut buf[filled..], offset + filled as u64)?;
+            if n == 0 {
+                break;
+            }
+            filled += n;
+        }
+        buf.truncate(filled);
+        Ok(buf)
+    }
+}
+
+#[cfg(test)]
+mod range_reader_tests {
+    use super::*;
+
+    /// Through the handle, the bytes `get_range` reads: in the middle, up to
+    /// the end, past it, and from past it (GPU-608).
+    #[test]
+    fn a_handle_reads_what_get_range_reads() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = LocalStorage::new(dir.path()).unwrap();
+        let data: Vec<u8> = (0..100_000u32).map(|i| (i * 31 % 251) as u8).collect();
+        storage.put("p.pack", &data).unwrap();
+        let on_disk = storage.get("p.pack").unwrap().len() as u64;
+        let reader = storage.open_ranged("p.pack").unwrap().expect("local storage keeps a handle");
+        for (offset, len) in [(0, 10), (12_345, 4096), (99_990, 10), (on_disk - 5, 50), (on_disk, 8), (on_disk + 100, 8), (0, 0)] {
+            assert_eq!(
+                reader.read_range(offset, len).unwrap(),
+                storage.get_range("p.pack", offset, len).unwrap(),
+                "offset {offset}, len {len}"
+            );
+        }
+        assert!(matches!(storage.open_ranged("missing.pack"), Err(MoonclipError::NotFound(_))));
+    }
+}
+
 /// A file being written by [`StorageBackend::put_streamed`].
 ///
 /// A pack is written while its tensors are still being compressed, so that
@@ -517,6 +601,20 @@ impl StorageBackend for LocalStorage {
         let mut buf = Vec::with_capacity(len.min(usize::try_from(left).unwrap_or(usize::MAX)));
         file.take(len as u64).read_to_end(&mut buf)?;
         Ok(buf)
+    }
+
+    fn open_ranged(&self, rel_path: &str) -> Result<Option<Box<dyn RangeReader>>> {
+        // Opened as `get_range` opens it. On Windows `File::open` shares
+        // delete, so a load holding it does not stop a merge's unlink.
+        let file = match std::fs::File::open(self.full_path(rel_path)?) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Err(MoonclipError::NotFound(rel_path.to_string()));
+            }
+            Err(e) => return Err(e.into()),
+        };
+        let len = file.metadata()?.len();
+        Ok(Some(Box::new(LocalRange { file, len })))
     }
 
     fn exists(&self, rel_path: &str) -> Result<bool> {

@@ -1382,6 +1382,12 @@ impl Core {
             }
             _ => None,
         };
+        // Larger, it is read by range, through one handle for every tensor
+        // in it rather than an open per tensor (GPU-608).
+        let reader = match (&pack_data, &rank_entry.pack_file) {
+            (None, Some(path)) => self.storage.open_ranged(path)?,
+            _ => None,
+        };
 
         // Prefetch the base snapshot's entries + pack once, shared across
         // all tensors (instead of re-reading per delta/skipped tensor).
@@ -1408,7 +1414,11 @@ impl Core {
                                 Some(ref p) if re.total_compressed <= WHOLE_PACK_READ_LIMIT => {
                                     tensor::OwnedPack::Whole(Arc::new(self.storage.get(p)?))
                                 }
-                                Some(ref p) => tensor::OwnedPack::Ranged(p.as_str().into()),
+                                // Opened once, for every tensor read out of it.
+                                Some(ref p) => tensor::OwnedPack::Ranged(
+                                    p.as_str().into(),
+                                    self.storage.open_ranged(p)?.map(Arc::from),
+                                ),
                                 None => tensor::OwnedPack::PerFile,
                             };
                             let entries = re
@@ -1473,7 +1483,7 @@ impl Core {
                         &snap.compression,
                         match (&pack_data, &rank_entry.pack_file) {
                             (Some(bytes), _) => tensor::PackSource::Whole(bytes),
-                            (None, Some(path)) => tensor::PackSource::Ranged(path),
+                            (None, Some(path)) => tensor::PackSource::Ranged(path, reader.as_deref()),
                             (None, None) => tensor::PackSource::PerFile,
                         },
                         &resolver,
@@ -1655,8 +1665,12 @@ impl Core {
             ))
         })?;
 
+        let reader = match rank_entry.pack_file {
+            Some(ref path) if names.len() > 1 => self.storage.open_ranged(path)?,
+            _ => None,
+        };
         let pack = match rank_entry.pack_file {
-            Some(ref path) => tensor::PackSource::Ranged(path),
+            Some(ref path) => tensor::PackSource::Ranged(path, reader.as_deref()),
             None => tensor::PackSource::PerFile,
         };
         // `false`: one tensor's worth of base, not the base checkpoint. That
@@ -2165,9 +2179,18 @@ impl Core {
             .filter(|r| r.snap_id == base.id)
             .map(|r| Arc::clone(&r.tensors));
 
+        // Held open for the save's reads of the base, unless its bytes are
+        // in memory; a base that cannot be opened is read as before, and a
+        // tensor whose bytes are not there is saved as a full.
+        let reader = match (&raw, &rank_entry.pack_file) {
+            (None, Some(path)) => self.storage.open_ranged(path).ok().flatten(),
+            _ => None,
+        };
+
         Some(BaseCache {
             storage: Arc::clone(&self.storage),
             pack_file: rank_entry.pack_file.clone(),
+            reader,
             entries,
             compression: base.compression.clone(),
             raw,
@@ -2264,7 +2287,8 @@ impl Core {
             Some(ref path) if whole_pack => {
                 tensor::OwnedPack::Whole(Arc::new(self.storage.get(path)?))
             }
-            Some(path) => tensor::OwnedPack::Ranged(path.into()),
+            // One tensor is read from it: a handle would be one open anyway.
+            Some(path) => tensor::OwnedPack::Ranged(path.into(), None),
             None => tensor::OwnedPack::PerFile,
         };
 

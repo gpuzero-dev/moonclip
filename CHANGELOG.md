@@ -21,6 +21,12 @@
   over a block held in cache. On 512 MiB with 16 threads: shuffling bf16 from
   153 to 44 ms and fp32 from 76 to 45 ms; unshuffling from 62 to 51 and from
   59 to 46 ms. The stored bytes are the same.
+- **A pack read by range is opened once (GPU-608).** Past 64 MiB a load
+  reads each tensor out of the pack by range, and local storage opened the
+  file again for every one, as did a save reading its base and the recovery
+  check: on Windows about 40 µs an open, some 25 ms a load of 600 tensors.
+  `StorageBackend::open_ranged` now hands a handle the reads share, for
+  local storage; other backends answer `None` and read by path as before.
 
 ## 0.4.11 — 2026-12-07
 

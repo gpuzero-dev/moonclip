@@ -2489,6 +2489,88 @@ impl StorageBackend for MeasuredStorage {
     }
 }
 
+/// Counts the opens of a pack, by handle and by ranged read, for the test
+/// below.
+struct CountedOpens {
+    inner: LocalStorage,
+    handles: AtomicUsize,
+    ranged: AtomicUsize,
+}
+
+impl StorageBackend for CountedOpens {
+    fn put(&self, rel_path: &str, data: &[u8]) -> Result<()> {
+        self.inner.put(rel_path, data)
+    }
+    fn put_parts(&self, rel_path: &str, parts: &[&[u8]]) -> Result<()> {
+        self.inner.put_parts(rel_path, parts)
+    }
+    fn get(&self, rel_path: &str) -> Result<Vec<u8>> {
+        self.inner.get(rel_path)
+    }
+    fn get_range(&self, rel_path: &str, offset: u64, len: usize) -> Result<Vec<u8>> {
+        if rel_path.ends_with(".pack") {
+            self.ranged.fetch_add(1, Ordering::Relaxed);
+        }
+        self.inner.get_range(rel_path, offset, len)
+    }
+    fn open_ranged(&self, rel_path: &str) -> Result<Option<Box<dyn crate::storage::RangeReader>>> {
+        self.handles.fetch_add(1, Ordering::Relaxed);
+        self.inner.open_ranged(rel_path)
+    }
+    fn exists(&self, rel_path: &str) -> Result<bool> {
+        self.inner.exists(rel_path)
+    }
+    fn delete(&self, rel_path: &str) -> Result<()> {
+        self.inner.delete(rel_path)
+    }
+    fn list(&self, prefix: &str) -> Result<Vec<String>> {
+        self.inner.list(prefix)
+    }
+}
+
+/// A pack too large to read whole is read by range, through one handle: it
+/// was opened again for every tensor in it, hundreds of opens per load, each
+/// costly on Windows (GPU-608).
+#[test]
+fn a_load_by_range_opens_its_pack_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let counted = Arc::new(CountedOpens {
+        inner: LocalStorage::new(dir.path()).unwrap(),
+        handles: AtomicUsize::new(0),
+        ranged: AtomicUsize::new(0),
+    });
+    let storage: Arc<dyn StorageBackend> = Arc::clone(&counted) as Arc<dyn StorageBackend>;
+    let coord = open(&storage);
+
+    // Noise, so the pack stays past `WHOLE_PACK_READ_LIMIT` compressed.
+    let mut s = 0x9E37_79B9_7F4A_7C15u64;
+    let tensors: Vec<TensorData> = (0..36)
+        .map(|i| TensorData {
+            name: format!("w{i}"),
+            shape: vec![2 << 20],
+            dtype: "uint8".into(),
+            data: (0..2usize << 20)
+                .map(|_| {
+                    s ^= s << 13;
+                    s ^= s >> 7;
+                    s ^= s << 17;
+                    (s >> 24) as u8
+                })
+                .collect(),
+        })
+        .collect();
+    let snap_id = coord.save(1, tensors.clone(), HashMap::new()).unwrap();
+    counted.handles.store(0, Ordering::Relaxed);
+    counted.ranged.store(0, Ordering::Relaxed);
+
+    let loaded = coord.load(snap_id).unwrap();
+    for t in &tensors {
+        assert!(loaded[&t.name] == t.data, "{} came back different", t.name);
+    }
+    assert_eq!(counted.handles.load(Ordering::Relaxed), 1, "the pack was not opened once");
+    assert_eq!(counted.ranged.load(Ordering::Relaxed), 0, "tensors were still read by path");
+}
+
 /// One tiny tensor beside one large incompressible one, so "read the whole
 /// pack" and "read one tensor" are separated by orders of magnitude.
 ///
