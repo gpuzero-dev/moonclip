@@ -23,6 +23,10 @@
 - **S3 retries are spread out (GPU-612).** A retry waited a fixed 200 ms,
   then 400 ms, so transfers refused together by a 503 or 429 came back
   together. It now waits half the backoff plus a random part of the rest.
+- **The OIDC token goes to STS in a POST body (GPU-613).** The web-identity
+  exchange sent `WebIdentityToken` in the query of a GET, where proxies log
+  the URL and a long token runs into its length limits. It is now a form
+  POST, as the AWS SDKs send it.
 
 ## 0.4.12 — 2026-12-07
 

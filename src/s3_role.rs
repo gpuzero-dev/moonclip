@@ -143,16 +143,19 @@ impl RoleCredentials {
                         "AWS_WEB_IDENTITY_TOKEN_FILE {token_file:?} could not be read: {e}"
                     ))
                 })?;
+                // In a form body, not the query (GPU-613): a URL is what
+                // proxies and load balancers log, and an OIDC token of a few
+                // kilobytes runs into their limits on its length. The SDKs
+                // send it this way.
                 let body = answered(
                     "STS AssumeRoleWithWebIdentity",
-                    self.agent
-                        .get(sts)
-                        .query("Action", "AssumeRoleWithWebIdentity")
-                        .query("Version", "2011-06-15")
-                        .query("RoleArn", role_arn)
-                        .query("RoleSessionName", session_name)
-                        .query("WebIdentityToken", token.trim())
-                        .call(),
+                    self.agent.post(sts).send_form([
+                        ("Action", "AssumeRoleWithWebIdentity"),
+                        ("Version", "2011-06-15"),
+                        ("RoleArn", role_arn.as_str()),
+                        ("RoleSessionName", session_name.as_str()),
+                        ("WebIdentityToken", token.trim()),
+                    ]),
                 )?;
                 let value = |name: &str| crate::s3::extract_xml_value(&body, name);
                 match (value("AccessKeyId"), value("SecretAccessKey"), value("SessionToken")) {
@@ -345,10 +348,10 @@ mod tests {
         move |name| map.get(name).cloned()
     }
 
-    /// A server answering each request with `answer(method, path, headers)`,
-    /// and the requests it saw.
+    /// A server answering each request with `answer(method, path, headers,
+    /// body)`, and the requests it saw.
     fn serve(
-        answer: impl Fn(&str, &str, &HashMap<String, String>) -> (u16, String) + Send + Sync + 'static,
+        answer: impl Fn(&str, &str, &HashMap<String, String>, &str) -> (u16, String) + Send + Sync + 'static,
     ) -> (String, Arc<Mutex<Vec<String>>>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = format!("http://{}", listener.local_addr().unwrap());
@@ -382,7 +385,7 @@ mod tests {
                 let mut parts = first.split_whitespace();
                 let (method, path) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""));
                 log.lock().unwrap().push(format!("{method} {path}"));
-                let (code, body) = answer(method, path, &headers);
+                let (code, body) = answer(method, path, &headers, &String::from_utf8_lossy(&body));
                 write!(
                     stream,
                     "HTTP/1.1 {code} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -450,7 +453,7 @@ mod tests {
 
     #[test]
     fn the_instance_role_is_read_with_an_imdsv2_session() {
-        let (address, seen) = serve(|method, path, headers| match (method, path) {
+        let (address, seen) = serve(|method, path, headers, _| match (method, path) {
             ("PUT", "/latest/api/token") => {
                 assert_eq!(headers.get("x-aws-ec2-metadata-token-ttl-seconds").map(String::as_str), Some("21600"));
                 (200, "SESSION".into())
@@ -475,7 +478,7 @@ mod tests {
 
     #[test]
     fn credentials_about_to_expire_are_fetched_again() {
-        let (address, seen) = serve(|_, _, _| {
+        let (address, seen) = serve(|_, _, _, _| {
             // Expiring in a minute: inside the refresh window.
             let soon = jiff::Timestamp::now() + jiff::SignedDuration::from_secs(60);
             (200, format!(r#"{{"AccessKeyId":"A","SecretAccessKey":"S","Token":"T","Expiration":"{soon}"}}"#))
@@ -492,7 +495,7 @@ mod tests {
         // GPU-360: a metadata mock handed out keys from 2020. Asked again on
         // every request, the source has nothing fresher; once per
         // AGAIN_AFTER is enough.
-        let (address, seen) = serve(|_, _, _| {
+        let (address, seen) = serve(|_, _, _, _| {
             (200, r#"{"AccessKeyId":"A","SecretAccessKey":"S","Token":"T","Expiration":"2020-01-01T00:00:00Z"}"#.into())
         });
         let role = RoleCredentials::new(RoleSource::Container { url: format!("{address}/creds"), authorization: None });
@@ -511,7 +514,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let token = dir.path().join("token");
         std::fs::write(&token, "secret-token\n").unwrap();
-        let (address, _) = serve(|_, path, headers| {
+        let (address, _) = serve(|_, path, headers, _| {
             assert_eq!(path, "/v2/credentials");
             match headers.get("authorization").map(String::as_str) {
                 Some("secret-token") => (200, r#"{"AccessKeyId":"A","SecretAccessKey":"S","Token":"T"}"#.into()),
@@ -530,10 +533,16 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let token = dir.path().join("token");
         std::fs::write(&token, "eyJ.oidc.token\n").unwrap();
-        let (address, seen) = serve(|method, path, _| {
-            assert_eq!(method, "GET");
-            assert!(path.contains("Action=AssumeRoleWithWebIdentity"), "{path}");
-            assert!(path.contains("WebIdentityToken=eyJ.oidc.token"), "{path}");
+        let (address, seen) = serve(|method, path, headers, body| {
+            // GPU-613: the token is in the body of a POST, never the URL.
+            assert_eq!(method, "POST");
+            assert!(!path.contains("eyJ"), "the token is in the URL: {path}");
+            assert_eq!(
+                headers.get("content-type").map(String::as_str),
+                Some("application/x-www-form-urlencoded")
+            );
+            assert!(body.contains("Action=AssumeRoleWithWebIdentity"), "{body}");
+            assert!(body.contains("WebIdentityToken=eyJ.oidc.token"), "{body}");
             (
                 200,
                 "<AssumeRoleWithWebIdentityResponse><AssumeRoleWithWebIdentityResult><Credentials>\
@@ -582,7 +591,7 @@ mod tests {
         assert!(error.contains("MOONCLIP_S3_ACCESS_KEY"), "{error}");
 
         // A role that answers.
-        let (address, _) = serve(|_, _, _| (200, r#"{"AccessKeyId":"R","SecretAccessKey":"S","Token":"T"}"#.into()));
+        let (address, _) = serve(|_, _, _, _| (200, r#"{"AccessKeyId":"R","SecretAccessKey":"S","Token":"T"}"#.into()));
         let role = signing_with(None, None, None, env(&[("AWS_CONTAINER_CREDENTIALS_FULL_URI", &address)])).unwrap();
         assert_eq!(keys(role), "role");
 
