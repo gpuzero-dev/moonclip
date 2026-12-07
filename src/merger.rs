@@ -415,6 +415,8 @@ fn do_stride_merge(
     pending_deletes: &Arc<PendingDeletes>,
 ) -> Result<()> {
     let mut manifest = crate::manifest::lock_manifest(manifest_lock);
+    // A pin another process made is only in `pins.json` (GPU-603).
+    crate::coordinator::sync_pins(storage.as_ref(), &mut manifest)?;
     let delta_count = manifest.pending_delta_count();
 
     // The depth limit is tested first so that it holds whatever `stride` is
@@ -621,7 +623,9 @@ pub(crate) fn do_full_merge_within(
     pending_deletes: &Arc<PendingDeletes>,
     unlink_wait: std::time::Duration,
 ) -> Result<MergeOutcome> {
-    let manifest = crate::manifest::lock_manifest(manifest_lock);
+    let mut manifest = crate::manifest::lock_manifest(manifest_lock);
+    // A pin another process made is only in `pins.json` (GPU-603).
+    crate::coordinator::sync_pins(storage.as_ref(), &mut manifest)?;
 
     let base_snap = manifest
         .last_full_snapshot()
@@ -914,22 +918,35 @@ pub(crate) fn do_full_merge_within(
 
     let mut manifest = crate::manifest::lock_manifest(manifest_lock);
     let delta_ids: Vec<Uuid> = deltas.iter().map(|s| s.id).collect();
-
-    // Pinned while the lock was down: the check at the top saw the pins of
-    // that moment, and a `pin()` that returned true during the writes above
-    // was then folded away with the rest (GPU-468). So the merge stands down,
-    // as it would have had the pin come first, and its files go with it.
-    if manifest
-        .snapshots
-        .iter()
-        .any(|s| s.pinned && (s.id == base_id || delta_ids.contains(&s.id)))
-    {
-        drop(manifest);
+    let stand_down = |outcome: Result<MergeOutcome>| {
         for pack in merged_snap.ranks.values().filter_map(|r| r.pack_file.as_ref()) {
             let _ = storage.delete(pack);
         }
         let _ = storage.remove_dir(&merged_dir);
-        return Ok(MergeOutcome::NothingToMerge);
+        outcome
+    };
+
+    // Pinned while the lock was down: the check at the top saw the pins of
+    // that moment, and a `pin()` that returned true during the writes above
+    // was then folded away with the rest (GPU-468). A pin from another
+    // process is only in `pins.json`, so that is read again first (GPU-603).
+    //
+    // Gone while the lock was down: a rewind's `Core::drop_abandoned` drops
+    // the history past the step it saves, and published, the result put a
+    // snapshot of that history back at the end of the manifest, where
+    // `load_latest` takes it, until the next save (GPU-603).
+    //
+    // Either way the merge stands down, as it would have had the pin or the
+    // rewind come first, and its files go with it.
+    if let Err(e) = crate::coordinator::sync_pins(storage.as_ref(), &mut manifest) {
+        drop(manifest);
+        return stand_down(Err(e));
+    }
+    let folded_ids: Vec<Uuid> = std::iter::once(base_id).chain(delta_ids.iter().copied()).collect();
+    let foldable = |id: &Uuid| manifest.snapshots.iter().any(|s| s.id == *id && !s.pinned);
+    if !folded_ids.iter().all(foldable) {
+        drop(manifest);
+        return stand_down(Ok(MergeOutcome::NothingToMerge));
     }
 
     // Publish the new manifest *before* deleting anything it replaces.
@@ -950,13 +967,10 @@ pub(crate) fn do_full_merge_within(
     // resume after the merge went back to the abandoned history.
     let previous = std::mem::take(&mut manifest.snapshots);
     let folded = |s: &Snapshot| delta_ids.contains(&s.id) || s.id == base_id;
-    // A rewind can have dropped every delta while the merge ran (see
-    // `Core::drop_abandoned`): the result then goes last, where `push` put it.
     manifest.snapshots = previous.iter().filter(|s| !folded(s)).cloned().collect();
-    let at = previous
-        .iter()
-        .rposition(|s| delta_ids.contains(&s.id))
-        .map_or(manifest.snapshots.len(), |newest| previous[..newest].iter().filter(|s| !folded(s)).count());
+    // Found: every delta was checked present above.
+    let newest = previous.iter().rposition(|s| delta_ids.contains(&s.id)).unwrap_or(previous.len());
+    let at = previous[..newest].iter().filter(|s| !folded(s)).count();
     manifest.snapshots.insert(at, merged_snap);
 
     if let Err(e) = crate::manifest_io::persist(storage.as_ref(), &mut manifest) {
@@ -2028,6 +2042,128 @@ mod tests {
         fn remove_dir(&self, p: &str) -> Result<()> {
             self.inner.remove_dir(p)
         }
+    }
+
+    /// Runs `hook` on the merge's first pack read: after the claim, with the
+    /// manifest lock down, while the merged pack is still to be written.
+    /// What another process or a save does in that window, the hook does.
+    struct OnFirstRead {
+        inner: Arc<LocalStorage>,
+        hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    }
+
+    impl OnFirstRead {
+        fn arrive(&self, p: &str) {
+            if p.ends_with(".pack") {
+                if let Some(hook) = self.hook.lock().unwrap().take() {
+                    hook();
+                }
+            }
+        }
+    }
+
+    impl StorageBackend for OnFirstRead {
+        fn put(&self, p: &str, data: &[u8]) -> Result<()> {
+            self.inner.put(p, data)
+        }
+        fn put_parts(&self, p: &str, parts: &[&[u8]]) -> Result<()> {
+            self.inner.put_parts(p, parts)
+        }
+        fn get(&self, p: &str) -> Result<Vec<u8>> {
+            self.arrive(p);
+            self.inner.get(p)
+        }
+        fn get_range(&self, p: &str, offset: u64, len: usize) -> Result<Vec<u8>> {
+            self.arrive(p);
+            self.inner.get_range(p, offset, len)
+        }
+        fn exists(&self, p: &str) -> Result<bool> {
+            self.inner.exists(p)
+        }
+        fn delete(&self, p: &str) -> Result<()> {
+            self.inner.delete(p)
+        }
+        fn list(&self, prefix: &str) -> Result<Vec<String>> {
+            self.inner.list(prefix)
+        }
+        fn remove_dir(&self, p: &str) -> Result<()> {
+            self.inner.remove_dir(p)
+        }
+    }
+
+    /// The snapshot directories on disk, which after a merge that stood down
+    /// are the ones the manifest names and nothing it wrote.
+    fn snapshot_dirs(storage: &dyn StorageBackend) -> std::collections::BTreeSet<String> {
+        storage
+            .list("snapshots/")
+            .unwrap()
+            .into_iter()
+            .filter_map(|p| p.split('/').nth(1).map(str::to_string))
+            .collect()
+    }
+
+    /// A rewind that drops the deltas a full merge is folding: published,
+    /// the merge put a snapshot of the abandoned history back at the end of
+    /// the manifest, which `load_latest` takes (GPU-603).
+    #[test]
+    fn a_rewind_during_a_full_merge_is_not_undone_by_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let plain = Arc::new(LocalStorage::new(dir.path()).unwrap());
+        let (manifest, _) = delta_run(plain.as_ref(), 2, 20_000, 3);
+        let rewound_to = manifest.snapshots[2].step;
+        let before = snapshot_dirs(plain.as_ref());
+        let manifest = Arc::new(Mutex::new(manifest));
+
+        let rewind = {
+            let manifest = Arc::clone(&manifest);
+            move || manifest.lock().unwrap().snapshots.retain(|s| s.step < rewound_to)
+        };
+        let storage: Arc<dyn StorageBackend> =
+            Arc::new(OnFirstRead { inner: Arc::clone(&plain), hook: Mutex::new(Some(Box::new(rewind))) });
+
+        assert_eq!(
+            do_full_merge(&storage, &manifest, &ZSTD3, &unread(), &no_remote()).unwrap(),
+            MergeOutcome::NothingToMerge
+        );
+        let m = manifest.lock().unwrap();
+        assert!(
+            m.snapshots.iter().all(|s| s.step < rewound_to),
+            "the merge published the history the rewind dropped"
+        );
+        assert_eq!(m.snapshots.len(), 2, "the snapshots the rewind kept were folded");
+        assert_eq!(snapshot_dirs(plain.as_ref()), before, "the merge left its own files behind");
+    }
+
+    /// A pin made from another process lands in `pins.json` only: the merge
+    /// read the manifest's flags and folded the pinned base away (GPU-603).
+    #[test]
+    fn a_pin_from_another_process_during_a_full_merge_holds() {
+        let dir = tempfile::tempdir().unwrap();
+        let plain = Arc::new(LocalStorage::new(dir.path()).unwrap());
+        let (manifest, _) = delta_run(plain.as_ref(), 2, 20_000, 3);
+        let base_id = manifest.snapshots[0].id;
+        let count = manifest.snapshots.len();
+        let before = snapshot_dirs(plain.as_ref());
+        let manifest = Arc::new(Mutex::new(manifest));
+
+        let pin = {
+            let plain = Arc::clone(&plain);
+            move || {
+                let json = serde_json::to_vec(&[base_id]).unwrap();
+                plain.put("pins.json", &crate::manifest_io::seal(json)).unwrap();
+            }
+        };
+        let storage: Arc<dyn StorageBackend> =
+            Arc::new(OnFirstRead { inner: Arc::clone(&plain), hook: Mutex::new(Some(Box::new(pin))) });
+
+        assert_eq!(
+            do_full_merge(&storage, &manifest, &ZSTD3, &unread(), &no_remote()).unwrap(),
+            MergeOutcome::NothingToMerge
+        );
+        let m = manifest.lock().unwrap();
+        assert_eq!(m.snapshots.len(), count, "the pinned base was folded away");
+        assert!(m.snapshots.iter().any(|s| s.id == base_id && s.pinned));
+        assert_eq!(snapshot_dirs(plain.as_ref()), before, "the merge left its own files behind");
     }
 
     /// The forced path's unlink must come out of the budget it was given.

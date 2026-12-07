@@ -136,6 +136,64 @@ const SAVE_BATCH_BYTES: usize = 64 << 20;
 /// since it sits beside the whole decompressed snapshot until the load ends.
 const WHOLE_PACK_READ_LIMIT: u64 = 64 << 20;
 
+/// The pinned snapshots as ``pins.json`` has them, or ``None`` for a
+/// store that predates the file - whose pins are only the manifest's
+/// flags.
+///
+/// The file names snapshots by id and is sealed like the manifest
+/// (GPU-602). Until 0.4.11 it named steps, unsealed: a step pinned two
+/// snapshots once a rewind rewrote it, and a damaged file read as
+/// whatever it parsed to. A file of steps is still read, each step as the
+/// newest snapshot there, which is the one that pin was made for, and is
+/// written back as ids at the next pin; without that, a fork made before
+/// would lose the step it starts from to the parent's retention.
+pub(crate) fn read_pins(storage: &dyn StorageBackend, manifest: &Manifest) -> Result<Option<Vec<Uuid>>> {
+    let bytes = match storage.get(PINS_FILE) {
+        Ok(bytes) => bytes,
+        Err(MoonclipError::NotFound(_)) => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let serialization = |e: serde_json::Error| MoonclipError::Serialization(format!("{PINS_FILE}: {e}"));
+    match crate::manifest_io::unseal(&bytes, PINS_FILE, true) {
+        Ok(body) => serde_json::from_slice::<Vec<Uuid>>(body).map(Some).map_err(serialization),
+        Err(MoonclipError::IntegrityError { actual, .. }) if actual == "none" => {
+            // No seal at all: the file of steps. Local storage pads what it
+            // writes to a page with zeros; the JSON is what comes before.
+            let end = bytes.iter().rposition(|&b| b != 0).map(|i| i + 1).unwrap_or(0);
+            let steps: Vec<u64> = serde_json::from_slice(&bytes[..end]).map_err(serialization)?;
+            Ok(Some(
+                steps
+                    .into_iter()
+                    .filter_map(|step| {
+                        manifest.snapshots.iter().rev().find(|s| s.step == step && s.finalized).map(|s| s.id)
+                    })
+                    .collect(),
+            ))
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// Bring the manifest's pin flags in line with ``pins.json``.
+///
+/// Before every retention pass, because the file can have changed under
+/// this process: a fork pins its parent's step from its own process while
+/// the parent keeps training, and the parent's manifest never hears of it.
+/// The merger asks too, before it folds and again before it publishes
+/// (GPU-603): a pin made from another process while it wrote was
+/// folded away.
+/// When the file exists it decides - an unpin from elsewhere counts as
+/// much as a pin - and when it does not, the manifest's flags stand.
+pub(crate) fn sync_pins(storage: &dyn StorageBackend, manifest: &mut Manifest) -> Result<()> {
+    let Some(ids) = read_pins(storage, manifest)? else {
+        return Ok(());
+    };
+    for snapshot in manifest.snapshots.iter_mut().filter(|s| s.finalized) {
+        snapshot.pinned = ids.contains(&snapshot.id);
+    }
+    Ok(())
+}
+
 /// Split `unique` (indices into `tensors`) into consecutive batches of at most
 /// `budget` raw bytes each, in order, never empty. Consecutive and in order
 /// because the blobs land in the pack in the order the tensors come.
@@ -1689,7 +1747,7 @@ impl Core {
         // another process with this store open reads, and its own manifest -
         // held in memory, written whole at its next save - would otherwise
         // erase the pin without ever having seen it.
-        let mut ids = match self.read_pins(&manifest)? {
+        let mut ids = match read_pins(self.storage.as_ref(), &manifest)? {
             Some(ids) => ids,
             None => manifest.snapshots.iter().filter(|s| s.pinned && s.finalized).map(|s| s.id).collect(),
         };
@@ -1703,64 +1761,13 @@ impl Core {
         Ok(true)
     }
 
-    /// The pinned snapshots as ``pins.json`` has them, or ``None`` for a
-    /// store that predates the file - whose pins are only the manifest's
-    /// flags.
-    ///
-    /// The file names snapshots by id and is sealed like the manifest
-    /// (GPU-602). Until 0.4.11 it named steps, unsealed: a step pinned two
-    /// snapshots once a rewind rewrote it, and a damaged file read as
-    /// whatever it parsed to. A file of steps is still read, each step as the
-    /// newest snapshot there, which is the one that pin was made for, and is
-    /// written back as ids at the next pin; without that, a fork made before
-    /// would lose the step it starts from to the parent's retention.
-    fn read_pins(&self, manifest: &Manifest) -> Result<Option<Vec<Uuid>>> {
-        let bytes = match self.storage.get(PINS_FILE) {
-            Ok(bytes) => bytes,
-            Err(MoonclipError::NotFound(_)) => return Ok(None),
-            Err(e) => return Err(e),
-        };
-        let serialization = |e: serde_json::Error| MoonclipError::Serialization(format!("{PINS_FILE}: {e}"));
-        match crate::manifest_io::unseal(&bytes, PINS_FILE, true) {
-            Ok(body) => serde_json::from_slice::<Vec<Uuid>>(body).map(Some).map_err(serialization),
-            Err(MoonclipError::IntegrityError { actual, .. }) if actual == "none" => {
-                // No seal at all: the file of steps. Local storage pads what it
-                // writes to a page with zeros; the JSON is what comes before.
-                let end = bytes.iter().rposition(|&b| b != 0).map(|i| i + 1).unwrap_or(0);
-                let steps: Vec<u64> = serde_json::from_slice(&bytes[..end]).map_err(serialization)?;
-                Ok(Some(
-                    steps
-                        .into_iter()
-                        .filter_map(|step| {
-                            manifest.snapshots.iter().rev().find(|s| s.step == step && s.finalized).map(|s| s.id)
-                        })
-                        .collect(),
-                ))
-            }
-            Err(e) => Err(e),
-        }
-    }
-
     fn write_pins(&self, ids: &[Uuid]) -> Result<()> {
         let json = serde_json::to_vec(ids).map_err(|e| MoonclipError::Serialization(e.to_string()))?;
         self.storage.put(PINS_FILE, &crate::manifest_io::seal(json))
     }
 
-    /// Bring the manifest's pin flags in line with ``pins.json``.
-    ///
-    /// Before every retention pass, because the file can have changed under
-    /// this process: a fork pins its parent's step from its own process while
-    /// the parent keeps training, and the parent's manifest never hears of it.
-    /// When the file exists it decides - an unpin from elsewhere counts as
-    /// much as a pin - and when it does not, the manifest's flags stand.
     fn sync_pins(&self, manifest: &mut Manifest) -> Result<()> {
-        let Some(ids) = self.read_pins(manifest)? else {
-            return Ok(());
-        };
-        for snapshot in manifest.snapshots.iter_mut().filter(|s| s.finalized) {
-            snapshot.pinned = ids.contains(&snapshot.id);
-        }
-        Ok(())
+        sync_pins(self.storage.as_ref(), manifest)
     }
 
     fn pinned_steps(&self) -> Vec<u64> {
@@ -2498,10 +2505,9 @@ impl Core {
     /// it - and so does a full that a kept snapshot is computed against.
     /// Unfinalised ones are not judged here: another rank may be writing one.
     ///
-    /// shortcut: a full merge already under way over the abandoned history
-    /// still publishes its result, at a step past this one; the next save
-    /// drops it like the rest. Upgrade by having the merge check, before it
-    /// publishes, that its base is still in the manifest.
+    /// A full merge already under way over the abandoned history finds,
+    /// before it publishes, that what it folded is gone, and stands down
+    /// (GPU-603).
     fn drop_abandoned(&self, manifest: &mut Manifest, step: u64) -> Result<Vec<Snapshot>> {
         self.sync_pins(manifest)?;
         let mut abandoned: Vec<Uuid> = manifest

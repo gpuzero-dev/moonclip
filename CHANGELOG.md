@@ -17,6 +17,15 @@
   the training thread in between had already emptied the count, and the
   subtraction panicked in a debug build and wrapped in a release one. The
   delta is no longer counted, only the full that replaces it.
+- **A full merge no longer undoes a rewind, nor folds away a pin made by
+  another process (GPU-603).** The merge writes its result with the manifest
+  unlocked; if a save after a resume dropped the abandoned history meanwhile,
+  the merge still published a snapshot of it, newest, and a resume took it
+  until the next save. And the merger read only its own manifest's pin flags,
+  so a step a fork pinned from its own process, which reaches only
+  `pins.json`, was folded away. Both merges now read `pins.json`, and a full
+  merge whose snapshots are gone or pinned by the time it publishes stands
+  down and deletes what it wrote.
 - **A tensor no checkpoint can give back is refused when saved (GPU-600).**
   A quantized tensor, or any dtype Moonclip does not store, used to be saved
   in the pickled part of the checkpoint or as bytes nothing rebuilds, and the
