@@ -3403,7 +3403,10 @@ fn a_window_of_cheap_saves_takes_many_and_keeps_the_last_window() {
     for checkpoint in [10, 20, 30, 40, 50, 60] {
         assert!(saved.contains(&checkpoint), "checkpoint {checkpoint} not saved: {saved:?}");
     }
-    assert!(saved.len() > 12, "the cadence never came down: {saved:?}");
+    // Six checkpoints, so any seventh save is one the cadence chose. How many
+    // more depends on the box's timings: a slow CI runner took six, which a
+    // bound of twelve read as none (the CD of 0.4.8).
+    assert!(saved.len() > 6, "the cadence never came down: {saved:?}");
     assert!(coord.cadence().unwrap() < 10);
 
     let snaps = coord.list_snapshots();
