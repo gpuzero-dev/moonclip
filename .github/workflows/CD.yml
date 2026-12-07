@@ -1,7 +1,7 @@
 name: CD
 
 # A push to the deploy branch is a release: `git push origin main:deploy`
-# runs CI.yml on the commit, tags the version Cargo.toml and pyproject.toml
+# takes main's CI.yml on the commit, or runs it here, then tags the version Cargo.toml and pyproject.toml
 # carry, and publishes it - the crate to crates.io, the sdist and the wheels to
 # PyPI. The same branch the other projects deploy from, so no tag is ever typed
 # by hand.
@@ -60,11 +60,55 @@ permissions:
 # the tag from it. The order is unchanged, since `crate` already waits for
 # `tag`.
 jobs:
+  # main's CI on this very commit, when there is one. `git push origin main
+  # main:deploy` starts it and this run together, and running every check a
+  # second time beside it only spent the Actions minutes twice: its verdict is
+  # the one to take. This job waits for it and says whether it was green.
+  # When it was not - failed, cancelled, or no run of CI.yml on main for this
+  # commit, such as a deploy pushed long after - `ci` below runs the whole of
+  # it here, so the rule stands: nothing goes out unless every check passed on
+  # the commit that is published.
+  main-ci:
+    runs-on: ubuntu-latest
+    # Waiting costs one small runner for as long as main's CI takes, which is
+    # under twenty minutes on every release so far.
+    timeout-minutes: 90
+    permissions:
+      actions: read
+    outputs:
+      green: ${{ steps.wait.outputs.green }}
+    steps:
+      - name: Wait for main's CI on this commit
+        id: wait
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          runs="repos/$GITHUB_REPOSITORY/actions/workflows/CI.yml/runs?head_sha=$GITHUB_SHA&branch=main&event=push&per_page=1"
+          while :; do
+            state=$(gh api "$runs" --jq '.workflow_runs[0] | "\(.status) \(.conclusion) \(.html_url)"')
+            case "$state" in
+              "" | null*)
+                echo "No CI run on main for $GITHUB_SHA: the whole CI runs here."
+                echo "green=false" >> "$GITHUB_OUTPUT"; exit 0 ;;
+              "completed success "*)
+                echo "main's CI is green on this commit: ${state##* }"
+                echo "green=true" >> "$GITHUB_OUTPUT"; exit 0 ;;
+              completed*)
+                echo "main's CI did not pass on this commit ($state): the whole CI runs here."
+                echo "green=false" >> "$GITHUB_OUTPUT"; exit 0 ;;
+            esac
+            echo "main's CI is still running: $state"
+            sleep 30
+          done
+
   # The whole CI of this commit first, and nothing is tagged or published
   # unless it passes (GPU-443, GPU-487): CI before CD. CI.yml also runs on its
   # own for every other branch, but a release goes out only when everything it
   # runs is green on the very commit that is published.
   ci:
+    needs: main-ci
+    if: needs.main-ci.outputs.green != 'true'
     uses: ./.github/workflows/CI.yml
     # CI.yml's jobs cancel the whole run when one fails (fail fast).
     permissions:
@@ -72,7 +116,10 @@ jobs:
       actions: write
 
   tag:
-    needs: ci
+    needs: [main-ci, ci]
+    # A skipped `ci` is main's CI green on this commit; the condition is what
+    # lets `tag` run after it, since a job whose need was skipped is skipped.
+    if: ${{ !cancelled() && needs.main-ci.result == 'success' && (needs.ci.result == 'success' || needs.ci.result == 'skipped') }}
     runs-on: ubuntu-latest
     # The one job that writes: it pushes the tag, with the deploy key that
     # only this environment holds. `production` opens only for deploy, where
@@ -157,6 +204,7 @@ jobs:
       contents: read
       id-token: write
     needs: tag
+    if: ${{ !cancelled() && needs.tag.result == 'success' }}
     runs-on: ubuntu-latest
     # The verification build compiles the crate once more.
     timeout-minutes: 20
@@ -297,6 +345,7 @@ jobs:
       contents: read
       id-token: write
     needs: [tag, crate]
+    if: ${{ !cancelled() && needs.tag.result == 'success' && needs.crate.result == 'success' }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     container:
@@ -397,6 +446,7 @@ jobs:
       contents: read
       id-token: write
     needs: [tag, sdist]
+    if: ${{ !cancelled() && needs.tag.result == 'success' && needs.sdist.result == 'success' }}
     runs-on: ${{ matrix.arch == 'aarch64' && 'ubuntu-24.04-arm' || 'ubuntu-latest' }}
     timeout-minutes: 20
     container:
@@ -528,6 +578,7 @@ jobs:
       contents: read
       id-token: write
     needs: [tag, sdist]
+    if: ${{ !cancelled() && needs.tag.result == 'success' && needs.sdist.result == 'success' }}
     # macos-15, not 14: GitHub retires the macOS 14 image on 2026-11-02, and
     # its scheduled brownouts already cancelled these jobs in the 0.3.2
     # release. The wheel still says MACOSX_DEPLOYMENT_TARGET below, not the
