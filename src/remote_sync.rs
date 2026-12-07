@@ -311,9 +311,11 @@ impl RemoteSyncer {
                             // something from.
                             let rate = upload_worker.lock().unwrap().rate;
                             let began = Instant::now();
-                            let announced = announce_pending(&local, &remote, rate);
+                            let listed = list_both(&local, &remote);
+                            let announced =
+                                listed.as_ref().is_some_and(|listed| announce_pending(listed, rate));
                             let outcome = catch_unwind(AssertUnwindSafe(|| {
-                                sync_all(&local, &remote, &deletes, &remote_steps_worker)
+                                sync_all(&local, &remote, &deletes, &remote_steps_worker, listed)
                             }));
                             if announced && matches!(outcome, Ok(Ok(()))) {
                                 eprintln!(
@@ -664,6 +666,22 @@ fn sync_checkpoint(
     deletes: &Arc<PendingDeletes>,
     remote_steps: &Mutex<Option<Vec<u64>>>,
 ) -> Result<Copied> {
+    sync_checkpoint_listed(local, remote, deletes, remote_steps, None)
+}
+
+/// [`sync_checkpoint`], starting from `listed` when the caller has just
+/// listed both stores whole: `sync_all` does, to say what the bucket lacks,
+/// and listing the snapshots of each again a moment later was one request to
+/// the bucket more for the same answer (GPU-614). Only the first listing:
+/// after each round the remote is asked again, because what it holds then is
+/// what the manifest may name.
+fn sync_checkpoint_listed(
+    local: &Arc<dyn StorageBackend>,
+    remote: &Arc<dyn StorageBackend>,
+    deletes: &Arc<PendingDeletes>,
+    remote_steps: &Mutex<Option<Vec<u64>>>,
+    listed: Option<Listing>,
+) -> Result<Copied> {
     // A view whose newest snapshot was left out is no view of the point
     // (GPU-567): a merge or a rewind removed its files while this read
     // the manifest, and what is left names an older one. Read again - the
@@ -701,12 +719,19 @@ fn sync_checkpoint(
         .filter(|id| !point.contains(id))
         .collect();
 
-    let sizes: HashMap<String, u64> = local
-        .list_sized("snapshots")?
+    let (files, mut there) = match listed {
+        Some((files, there)) => (files, there),
+        None => (
+            local.list_sized("snapshots")?,
+            remote.list("snapshots")?.into_iter().collect(),
+        ),
+    };
+    let sizes: HashMap<String, u64> = files
         .into_iter()
+        .filter(|(file, _)| file.starts_with("snapshots"))
         .filter_map(|(file, size)| size.map(|size| (file, size)))
         .collect();
-    let mut there: HashSet<String> = remote.list("snapshots")?.into_iter().collect();
+    there.retain(|file| file.starts_with("snapshots"));
     let mut copied = Copied::default();
 
     // In two goes, each followed by the manifest of what the remote then
@@ -831,6 +856,7 @@ fn sync_all(
     remote: &Arc<dyn StorageBackend>,
     deletes: &Arc<PendingDeletes>,
     remote_steps: &Mutex<Option<Vec<u64>>>,
+    listed: Option<Listing>,
 ) -> Result<()> {
     // The newest checkpoint and a manifest naming it first, as the periodic
     // sync does (GPU-530). The whole store in listing order put the exit
@@ -842,7 +868,7 @@ fn sync_all(
     // this build does not read whole, a PUT refused - is said and does not
     // stop the sync: the whole store still goes up below, as it always did,
     // and the deletes still wait for that to succeed.
-    match sync_checkpoint(local, remote, deletes, remote_steps) {
+    match sync_checkpoint_listed(local, remote, deletes, remote_steps, listed) {
         Ok(outcome) => outcome.log("snapshots"),
         Err(e) => eprintln!("[Moonclip sync] The newest checkpoint did not go first: {}", e),
     }
@@ -1233,23 +1259,22 @@ fn falling_behind(
     ))
 }
 
+/// Every file of the local store with its size, and every key of the remote.
+type Listing = (Vec<(String, Option<u64>)>, HashSet<String>);
+
+/// Both stores listed whole, or None when either listing fails: the sync
+/// then lists for itself, and reports the error it meets.
+fn list_both(local: &Arc<dyn StorageBackend>, remote: &Arc<dyn StorageBackend>) -> Option<Listing> {
+    let files = local.list_sized("").ok()?;
+    let there = remote.list("").ok()?;
+    Some((files, there.into_iter().collect()))
+}
+
 /// Say, before the last sync, what the bucket still lacks and how long it
 /// should take, when that is enough to be waited for (GPU-578): a node idle
 /// for minutes at the end of a run, sending its queue, read as one stuck.
-/// Whether it said anything. A listing that fails says nothing: the sync
-/// itself reports its errors.
-fn announce_pending(
-    local: &Arc<dyn StorageBackend>,
-    remote: &Arc<dyn StorageBackend>,
-    rate: Option<f64>,
-) -> bool {
-    let Ok(files) = local.list_sized("") else {
-        return false;
-    };
-    let Ok(there) = remote.list("") else {
-        return false;
-    };
-    let there: HashSet<String> = there.into_iter().collect();
+/// Whether it said anything.
+fn announce_pending((files, there): &Listing, rate: Option<f64>) -> bool {
     let (count, bytes) = files
         .iter()
         .filter(|(file, _)| !file.starts_with(manifest_io::JOURNAL_DIR) && !there.contains(file))
@@ -2223,7 +2248,7 @@ mod tests {
         assert!(!deletes.keys.lock().unwrap().is_empty());
 
         let remote: Arc<dyn StorageBackend> = Arc::new(RecordingRemote::refusing(Arc::clone(&dst), MANIFEST));
-        assert!(sync_all(&local, &remote, &deletes, &Mutex::new(None)).is_err());
+        assert!(sync_all(&local, &remote, &deletes, &Mutex::new(None), None).is_err());
 
         // `whole_on` checks that every file the manifest names is still there.
         assert_eq!(whole_on(&dst), before);
@@ -2277,7 +2302,7 @@ mod tests {
             dead: std::sync::atomic::AtomicBool::new(false),
         });
 
-        assert!(sync_all(&local, &remote, &nothing_deleted(), &Mutex::new(None)).is_err());
+        assert!(sync_all(&local, &remote, &nothing_deleted(), &Mutex::new(None), None).is_err());
 
         let named = whole_on(&dst);
         assert_eq!(named.iter().max(), Some(&8), "the remote does not resume from the newest: {named:?}");
@@ -2444,6 +2469,23 @@ mod tests {
         for i in 0..20 {
             assert!(dst.exists(&format!("snapshots/s{i}/rank_0.pack")).unwrap());
         }
+    }
+
+    /// GPU-614: the last sync lists the bucket once to say what it lacks, and
+    /// the newest checkpoint starts from that listing instead of asking again.
+    /// Four: that one, one after each of the checkpoint's two rounds, and the
+    /// store's own after them, each needing what the bucket holds by then.
+    #[test]
+    fn the_last_sync_lists_the_bucket_once_for_the_checkpoint() {
+        let (_a, _b, local, inner) = two_stores();
+        saved(&local, &[1, 2, 3]);
+        let watched = Arc::new(Watched::new(inner));
+        let remote: Arc<dyn StorageBackend> = Arc::clone(&watched) as _;
+        let config = RemoteSyncConfig { sync_every_n_saves: 0 };
+        let mut syncer = RemoteSyncer::new(Arc::clone(&local), remote, config, nothing_deleted());
+        syncer.sync_now().unwrap();
+        syncer.shutdown();
+        assert_eq!(watched.list_calls.load(Ordering::Relaxed), 4);
     }
 
     /// Several files go at once, every one of them arrives whole, and the

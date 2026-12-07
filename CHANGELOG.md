@@ -27,6 +27,10 @@
   exchange sent `WebIdentityToken` in the query of a GET, where proxies log
   the URL and a long token runs into its length limits. It is now a form
   POST, as the AWS SDKs send it.
+- **The last sync lists the bucket one time fewer (GPU-614).** `sync_now`
+  listed both stores to say what the bucket lacked, then listed their
+  snapshots again to put the newest checkpoint up first. That checkpoint now
+  starts from the first listing.
 
 ## 0.4.12 — 2026-12-07
 
