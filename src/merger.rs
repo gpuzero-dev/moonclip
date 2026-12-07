@@ -25,6 +25,11 @@ use crate::storage::StorageBackend;
 /// never came at all.
 const FORCED_MERGE_GRACE: std::time::Duration = std::time::Duration::from_secs(30);
 
+/// Raw bytes a full merge reads back and compresses at once, as a save does
+/// (GPU-606). Small under test, so that the merges of tensors of a few KB the
+/// tests run go through many batches, as a real model's do.
+const MERGE_BATCH_BYTES: u64 = if cfg!(test) { 48 << 10 } else { crate::coordinator::SAVE_BATCH_BYTES as u64 };
+
 /// What a merge actually did.
 ///
 /// A merge that stood down is not a failure and not a success, and collapsing
@@ -764,25 +769,9 @@ pub(crate) fn do_full_merge_within(
             &base_snap
         };
 
-        let mut merged_tensors = Vec::new();
-        // The compressed blobs, held until the whole rank is known: the pack's
-        // descriptor records every offset, so it cannot be written before the
-        // last tensor has one.
-        let mut blobs: Vec<Vec<u8>> = Vec::new();
-        let mut offset = pack::HEADER_LEN;
-        let mut total_compressed = 0u64;
-        let mut total_raw = 0u64;
-
-        for entry in &source.tensors {
-            // An alias holds no bytes of its own: it points at another tensor
-            // in this same rank entry, which is materialized below under its
-            // own name. Carry the reference through untouched.
-            if entry.storage == TensorStorage::Alias {
-                total_raw += entry.raw_size;
-                merged_tensors.push(entry.clone());
-                continue;
-            }
-
+        // One tensor read back to its full bytes and compressed as a save
+        // writes a full, with its entry; run in parallel over a batch.
+        let merge_one = |entry: &TensorEntry| -> Result<(TensorEntry, Vec<u8>)> {
             let current_data = match entry.storage {
                 TensorStorage::Full => {
                     load_tensor_data(entry, source_snap, rank, storage)?
@@ -805,7 +794,7 @@ pub(crate) fn do_full_merge_within(
                     }
                     delta::apply_delta(&base_raw, &delta_bytes)?
                 }
-                TensorStorage::Alias => unreachable!("handled above"),
+                TensorStorage::Alias => unreachable!("carried through by the caller"),
             };
 
             // Store as full, at its place in the pack - once the bytes are
@@ -827,17 +816,16 @@ pub(crate) fn do_full_merge_within(
             let (compressed, shuffled) =
                 crate::shuffle::compress_full(&current_data, &entry.dtype, compression)?;
             let compressed_hash = hash_hex(&compressed);
-            total_compressed += compressed.len() as u64;
-            total_raw += current_data.len() as u64;
 
-            merged_tensors.push(TensorEntry {
+            Ok((TensorEntry {
                 name: entry.name.clone(),
                 shape: entry.shape.clone(),
                 dtype: entry.dtype.clone(),
                 storage: TensorStorage::Full,
                 alias_of: None,
                 filename: None,
-                offset,
+                // Where it lands in the pack is known once it is written.
+                offset: 0,
                 compressed_size: compressed.len() as u64,
                 raw_size: current_data.len() as u64,
                 hash_raw: raw_hash,
@@ -848,60 +836,110 @@ pub(crate) fn do_full_merge_within(
                 // it rewrites are the stored bytes, so the scale that
                 // describes them carries through with the dtype it belongs to.
                 quant_scale: entry.quant_scale,
-            });
+            }, compressed))
+        };
 
-            offset += compressed.len() as u64;
-            blobs.push(compressed);
-        }
-
-        let blobs_end = offset;
-        let alias_count = merged_tensors
-            .iter()
-            .filter(|t| t.storage == TensorStorage::Alias)
-            .count();
-        let full_count = merged_tensors.len() - alias_count;
-
-        // A rank of nothing but aliases holds no bytes, and still gets a pack:
-        // the descriptor in it is what startup recovery rebuilds a snapshot
-        // from, and a merge is the worst moment to produce something recovery
-        // cannot read — the run's whole history has just collapsed into this
-        // one snapshot. Same rule as the save path.
+        // Written as the save writes a pack (GPU-443): a batch of tensors at
+        // a time, in parallel, each batch's blobs appended and freed before
+        // the next. Gathered whole, the rank's compressed bytes were held
+        // until the descriptor could be written, a second copy of the
+        // checkpoint in memory - about 9 GB on deepseek-1b - and the tensors
+        // went through one at a time (GPU-606). The header goes in as zeros
+        // and is filled in once the descriptor's place is known; the bytes
+        // are the same, in the same order.
         let pack_file = format!("{}/rank_{}.pack", merged_dir, rank);
+        let mut merged_rank: Option<RankEntry> = None;
+        storage.put_streamed(&pack_file, &mut |sink| {
+            use rayon::prelude::*;
+            let mut merged_tensors: Vec<TensorEntry> = Vec::with_capacity(source.tensors.len());
+            let mut total_compressed = 0u64;
+            let mut total_raw = 0u64;
+            sink.append(&[0u8; pack::HEADER_LEN as usize])?;
+            let mut offset = pack::HEADER_LEN;
 
-        let rank_entry = RankEntry {
-            rank,
-            tensors: merged_tensors,
-            pack_file: Some(pack_file),
-            total_compressed,
-            total_raw,
-            skipped_count: alias_count,
-            delta_count: 0,
-            full_count,
-        };
+            let mut rest: &[TensorEntry] = &source.tensors;
+            while !rest.is_empty() {
+                // At least one tensor, then as many as fit the budget.
+                let mut take = 1;
+                let mut bytes = rest[0].raw_size;
+                while take < rest.len() && bytes + rest[take].raw_size <= MERGE_BATCH_BYTES {
+                    bytes += rest[take].raw_size;
+                    take += 1;
+                }
+                let (batch, tail) = rest.split_at(take);
+                rest = tail;
 
-        let pack_filename = rank_entry.pack_file.as_ref().expect("set just above");
-        let descriptor = pack::PackDescriptor {
-            snapshot_id: merged_id,
-            step: merged_step,
-            created_at: merged_created_at,
-            // A merge produces a full: there is no base left to apply.
-            base_snapshot_id: None,
-            metadata: merged_metadata.clone(),
-            compression: compression.clone(),
-            world_size,
-            rank: rank_entry.clone(),
-        };
-        let encoded = serde_json::to_vec(&descriptor)
-            .map_err(|e| MoonclipError::Serialization(e.to_string()))?;
-        let header = pack::encode_header(blobs_end, encoded.len() as u64);
+                // An alias holds no bytes of its own: it points at another
+                // tensor in this same rank entry, which is materialized under
+                // its own name. Carried through untouched, in its place.
+                let merged: Vec<Option<(TensorEntry, Vec<u8>)>> = batch
+                    .par_iter()
+                    .map(|entry| {
+                        if entry.storage == TensorStorage::Alias {
+                            Ok(None)
+                        } else {
+                            merge_one(entry).map(Some)
+                        }
+                    })
+                    .collect::<Result<_>>()?;
+                for (entry, merged) in batch.iter().zip(merged) {
+                    let Some((mut tensor, blob)) = merged else {
+                        total_raw += entry.raw_size;
+                        merged_tensors.push(entry.clone());
+                        continue;
+                    };
+                    tensor.offset = offset;
+                    offset += blob.len() as u64;
+                    total_compressed += blob.len() as u64;
+                    total_raw += tensor.raw_size;
+                    sink.append(&blob)?;
+                    merged_tensors.push(tensor);
+                }
+            }
+            let blobs_end = offset;
 
-        let mut parts: Vec<&[u8]> = Vec::with_capacity(blobs.len() + 2);
-        parts.push(&header);
-        parts.extend(blobs.iter().map(|b| b.as_slice()));
-        parts.push(&encoded);
-        storage.put_parts(pack_filename, &parts)?;
+            let alias_count = merged_tensors
+                .iter()
+                .filter(|t| t.storage == TensorStorage::Alias)
+                .count();
+            let full_count = merged_tensors.len() - alias_count;
 
-        merged_ranks.insert(rank, rank_entry);
+            // A rank of nothing but aliases holds no bytes, and still gets a pack:
+            // the descriptor in it is what startup recovery rebuilds a snapshot
+            // from, and a merge is the worst moment to produce something recovery
+            // cannot read — the run's whole history has just collapsed into this
+            // one snapshot. Same rule as the save path.
+
+            let rank_entry = RankEntry {
+                rank,
+                tensors: merged_tensors,
+                pack_file: Some(pack_file.clone()),
+                total_compressed,
+                total_raw,
+                skipped_count: alias_count,
+                delta_count: 0,
+                full_count,
+            };
+
+            let descriptor = pack::PackDescriptor {
+                snapshot_id: merged_id,
+                step: merged_step,
+                created_at: merged_created_at,
+                // A merge produces a full: there is no base left to apply.
+                base_snapshot_id: None,
+                metadata: merged_metadata.clone(),
+                compression: compression.clone(),
+                world_size,
+                rank: rank_entry.clone(),
+            };
+            let encoded = serde_json::to_vec(&descriptor)
+                .map_err(|e| MoonclipError::Serialization(e.to_string()))?;
+            sink.append(&encoded)?;
+            sink.overwrite(0, &pack::encode_header(blobs_end, encoded.len() as u64))?;
+            merged_rank = Some(rank_entry);
+            Ok(())
+        })?;
+        merged_ranks.insert(rank, merged_rank.expect("the pack was written"));
     }
 
     let merged_snap = Snapshot {
@@ -1187,6 +1225,94 @@ mod tests {
         }
         fn list(&self, prefix: &str) -> Result<Vec<String>> {
             self.inner.list(prefix)
+        }
+    }
+
+    /// Records what a merge appends to the pack it streams, and refuses the
+    /// whole-file write it used to make.
+    struct StreamProbe {
+        inner: LocalStorage,
+        appends: Mutex<Vec<usize>>,
+    }
+
+    struct ProbeSink<'a> {
+        bytes: Vec<u8>,
+        appends: &'a Mutex<Vec<usize>>,
+    }
+
+    impl crate::storage::PartSink for ProbeSink<'_> {
+        fn append(&mut self, bytes: &[u8]) -> Result<()> {
+            self.appends.lock().unwrap().push(bytes.len());
+            self.bytes.extend_from_slice(bytes);
+            Ok(())
+        }
+        fn overwrite(&mut self, offset: u64, bytes: &[u8]) -> Result<()> {
+            let at = offset as usize;
+            self.bytes[at..at + bytes.len()].copy_from_slice(bytes);
+            Ok(())
+        }
+    }
+
+    impl StorageBackend for StreamProbe {
+        fn put(&self, p: &str, data: &[u8]) -> Result<()> {
+            self.inner.put(p, data)
+        }
+        fn put_parts(&self, p: &str, _parts: &[&[u8]]) -> Result<()> {
+            panic!("{p} was gathered whole and written at once")
+        }
+        fn put_streamed(
+            &self,
+            p: &str,
+            fill: &mut dyn FnMut(&mut dyn crate::storage::PartSink) -> Result<()>,
+        ) -> Result<()> {
+            let mut sink = ProbeSink { bytes: Vec::new(), appends: &self.appends };
+            fill(&mut sink)?;
+            self.inner.put(p, &sink.bytes)
+        }
+        fn get(&self, p: &str) -> Result<Vec<u8>> {
+            self.inner.get(p)
+        }
+        fn get_range(&self, p: &str, offset: u64, len: usize) -> Result<Vec<u8>> {
+            self.inner.get_range(p, offset, len)
+        }
+        fn exists(&self, p: &str) -> Result<bool> {
+            self.inner.exists(p)
+        }
+        fn delete(&self, p: &str) -> Result<()> {
+            self.inner.delete(p)
+        }
+        fn list(&self, prefix: &str) -> Result<Vec<String>> {
+            self.inner.list(prefix)
+        }
+        fn remove_dir(&self, p: &str) -> Result<()> {
+            self.inner.remove_dir(p)
+        }
+    }
+
+    /// A full merge streams its pack a tensor's blob at a time, as a save
+    /// does: gathered whole, the rank's compressed bytes were a second copy
+    /// of the checkpoint in memory until the descriptor was written (GPU-606).
+    /// And what it streams loads back to the tensors, across many batches.
+    #[test]
+    fn a_full_merge_streams_its_pack_in_batches() {
+        let dir = tempfile::tempdir().unwrap();
+        let (manifest, expected) = delta_run(&LocalStorage::new(dir.path()).unwrap(), 8, 20_000, 2);
+        let probe = Arc::new(StreamProbe { inner: LocalStorage::new(dir.path()).unwrap(), appends: Mutex::new(Vec::new()) });
+        let storage: Arc<dyn StorageBackend> = Arc::clone(&probe) as Arc<dyn StorageBackend>;
+        const { assert!(8 * 20_000 > 2 * MERGE_BATCH_BYTES, "too little state for more than one batch") };
+        let manifest = Arc::new(Mutex::new(manifest));
+
+        assert_eq!(do_full_merge(&storage, &manifest, &ZSTD3, &unread(), &no_remote()).unwrap(), MergeOutcome::Merged);
+
+        let appends = probe.appends.lock().unwrap().clone();
+        // The header, one blob per tensor, the descriptor.
+        assert_eq!(appends.len(), 1 + 8 + 1, "{appends:?}");
+        assert_eq!(appends[0], pack::HEADER_LEN as usize);
+        let m = manifest.lock().unwrap();
+        let merged = &m.snapshots[0];
+        for (i, want) in expected.iter().enumerate() {
+            let entry = merged.ranks[&0].tensors.iter().find(|t| t.name == format!("w{i}")).unwrap();
+            assert_eq!(&load_tensor_data(entry, merged, 0, &storage).unwrap(), want, "w{i}");
         }
     }
 

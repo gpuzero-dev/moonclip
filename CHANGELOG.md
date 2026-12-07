@@ -9,6 +9,12 @@
   bytes whenever no `save_dtype` cast them: a second pass over the whole
   state in memory at every checkpoint. The first is now reused, and only a
   cast tensor is hashed again, as the bytes it is stored as.
+- **A full merge holds a batch, not the whole checkpoint (GPU-606).** It
+  gathered every compressed tensor of a rank before writing the pack, a
+  second copy of the checkpoint in memory (about 9 GB on deepseek-1b), and
+  read the tensors back one at a time. It now writes the pack as a save does:
+  64 MiB of tensors at a time, in parallel, each batch written and freed
+  before the next. The pack's bytes are the same.
 
 ## 0.4.11 — 2026-12-07
 

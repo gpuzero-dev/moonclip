@@ -128,7 +128,7 @@ struct SnapshotContext {
 /// from inside each tensor as well, compressed in 4 MiB frames (see
 /// `crate::compression`). A tensor larger than the budget is a batch by
 /// itself. A load reads and decompresses in batches of the same size.
-const SAVE_BATCH_BYTES: usize = 64 << 20;
+pub(crate) const SAVE_BATCH_BYTES: usize = 64 << 20;
 
 /// Compressed bytes up to which a load reads a pack whole rather than tensor
 /// by tensor (GPU-443). Below it the single read is cheaper than many small
