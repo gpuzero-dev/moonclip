@@ -481,7 +481,7 @@ impl S3Storage {
             match self.attempt_request(method, key, body, query_params) {
                 Ok(resp) => return Ok(resp),
                 Err(e) if attempt < MAX_ATTEMPTS && is_retryable(&e) => {
-                    std::thread::sleep(backoff);
+                    std::thread::sleep(jittered(backoff));
                     backoff *= 2;
                 }
                 Err(e) => return Err(e),
@@ -869,7 +869,7 @@ impl S3Storage {
                 }
                 Err(err) => {
                     if attempt < MAX_ATTEMPTS && is_retryable(&err) {
-                        std::thread::sleep(backoff);
+                        std::thread::sleep(jittered(backoff));
                         backoff *= 2;
                         continue;
                     }
@@ -884,6 +884,21 @@ impl S3Storage {
 /// short enough that a genuinely broken endpoint is reported while the caller
 /// still has a machine to react on.
 const MAX_ATTEMPTS: u32 = 3;
+
+/// `backoff`, less a random part of its second half (GPU-612).
+///
+/// A sync runs eight transfers, each with its own part uploads, and a 503 or
+/// a 429 from the bucket reaches them together: on a fixed backoff they all
+/// came back together, 200 ms later and again at 400, and met the same
+/// throttle. Spread over half the backoff they arrive apart, and none waits
+/// less than half of it. `RandomState` is seeded by the OS and keyed anew on
+/// every call, which is all the randomness this needs.
+fn jittered(backoff: std::time::Duration) -> std::time::Duration {
+    use std::hash::{BuildHasher, Hasher};
+    let random = std::collections::hash_map::RandomState::new().build_hasher().finish();
+    let half = backoff / 2;
+    half + half.mul_f64((random >> 11) as f64 / (1u64 << 53) as f64)
+}
 
 /// Turn a ureq failure into ours, keeping the status where callers can act on
 /// it.
@@ -1428,6 +1443,17 @@ mod tests {
     ///
     /// The other three bounds are R2's documented limits, which for parts are
     /// the same numbers S3 uses: 5 MiB minimum, 5 GiB maximum, 10000 parts.
+    /// GPU-612: retries of requests refused together do not come back
+    /// together, and none sooner than half its backoff.
+    #[test]
+    fn a_retry_waits_a_jittered_backoff() {
+        let base = std::time::Duration::from_millis(200);
+        let waits: Vec<_> = (0..200).map(|_| jittered(base)).collect();
+        assert!(waits.iter().all(|w| *w >= base / 2 && *w <= base), "{waits:?}");
+        let distinct: std::collections::HashSet<_> = waits.iter().collect();
+        assert!(distinct.len() > 100, "only {} distinct waits of 200", distinct.len());
+    }
+
     /// GPU-610: a streamed upload hands over parts all of one size, whatever
     /// pieces the bytes arrive in, and only the part not yet handed over can
     /// be rewritten.

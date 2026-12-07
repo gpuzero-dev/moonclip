@@ -20,6 +20,9 @@
   by doubling up to the object's size, so a multi-GB pack briefly held the
   old buffer beside one twice its size at every step. It now reserves the
   `Content-Length` up front.
+- **S3 retries are spread out (GPU-612).** A retry waited a fixed 200 ms,
+  then 400 ms, so transfers refused together by a 503 or 429 came back
+  together. It now waits half the backoff plus a random part of the rest.
 
 ## 0.4.12 — 2026-12-07
 
