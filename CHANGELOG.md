@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- **A save hashes the state once, not twice (GPU-605).** The hash taken to
+  find tied tensors was taken again to write each entry, over the same
+  bytes whenever no `save_dtype` cast them: a second pass over the whole
+  state in memory at every checkpoint. The first is now reused, and only a
+  cast tensor is hashed again, as the bytes it is stored as.
+
 ## 0.4.11 — 2026-12-07
 
 A store where 0.4.11 has pinned a snapshot has a `pins.json` that 0.4.10

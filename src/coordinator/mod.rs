@@ -1982,7 +1982,7 @@ impl Core {
         // ── 2. Deduplicate ──────────────────────────────────────────
         // Tied embeddings and repeated buffers hold identical bytes under
         // several names; store them once and point the rest at the copy.
-        let dedup = tensor::dedup_plan(&tensors);
+        let (dedup, hashes) = tensor::dedup_plan(&tensors);
         // An alias's bytes are never read again: its entry takes everything
         // from the tensor that is stored. Freed now rather than at the end,
         // unless the state is kept to be written again as a full.
@@ -2019,7 +2019,7 @@ impl Core {
             let mut processed: Vec<tensor::ProcessedTensor> = Vec::with_capacity(tensors.len());
 
             for batch in &batches {
-                let refs: Vec<&TensorData> = batch.iter().map(|&i| &tensors[i]).collect();
+                let refs: Vec<(&TensorData, &str)> = batch.iter().map(|&i| (&tensors[i], hashes[i].as_str())).collect();
                 let results = tensor::process_tensors_parallel(
                     &refs,
                     base_cache.as_ref(),

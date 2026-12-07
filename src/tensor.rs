@@ -161,7 +161,12 @@ impl BaseCache {
 /// Keyed on (hash, dtype): the cast applied later is deterministic, so
 /// equal input bytes of the same dtype stay equal afterwards. Shapes may
 /// differ — each alias entry keeps its own.
-pub fn dedup_plan(tensors: &[TensorData]) -> Vec<Option<String>> {
+///
+/// The hashes come back too, one per tensor: a tensor saved without a cast
+/// is stored as these very bytes, and hashing them again in
+/// [`process_tensor`] was a second pass over the whole state at every save
+/// (GPU-605).
+pub fn dedup_plan(tensors: &[TensorData]) -> (Vec<Option<String>>, Vec<String>) {
     use rayon::prelude::*;
 
     let hashes: Vec<String> = profile::time(profile::Phase::DedupHash, || {
@@ -184,7 +189,7 @@ pub fn dedup_plan(tensors: &[TensorData]) -> Vec<Option<String>> {
         }
     }
 
-    plan
+    (plan, hashes)
 }
 
 /// Build the entry for a tensor whose bytes live under another name.
@@ -229,6 +234,19 @@ pub fn process_tensor(
     delta_max_ratio: f64,
     save_dtype: &DTypePolicy,
 ) -> Result<ProcessedTensor> {
+    process_hashed_tensor(tensor, None, base_cache, compression, delta_max_ratio, save_dtype)
+}
+
+/// [`process_tensor`] for a tensor whose bytes `hash` is already known, as
+/// [`dedup_plan`] knows them: used unless a cast changes the bytes.
+pub fn process_hashed_tensor(
+    tensor: &TensorData,
+    hash: Option<&str>,
+    base_cache: Option<&BaseCache>,
+    compression: &CompressionAlgo,
+    delta_max_ratio: f64,
+    save_dtype: &DTypePolicy,
+) -> Result<ProcessedTensor> {
     use std::borrow::Cow;
 
     // The target is this tensor's, not the snapshot's: the weights and the
@@ -244,7 +262,10 @@ pub fn process_tensor(
             (Cow::Borrowed(&tensor.data), Cow::Borrowed(&tensor.dtype), None)
         };
 
-    let raw_hash = profile::time(profile::Phase::RawHash, || hash_hex(&working_data));
+    let raw_hash = match (&working_data, hash) {
+        (Cow::Borrowed(_), Some(hash)) => hash.to_string(),
+        _ => profile::time(profile::Phase::RawHash, || hash_hex(&working_data)),
+    };
 
     // Determine original_dtype field (set only if we actually cast)
     let orig_dtype = if *working_dtype != tensor.dtype {
@@ -709,9 +730,10 @@ fn load_tensor_raw(
 /// Returns entries and data to write, preserving order.
 ///
 /// Takes references so the caller can leave deduplicated tensors out
-/// without copying the ones it keeps.
+/// without copying the ones it keeps, each with its hash from
+/// [`dedup_plan`].
 pub fn process_tensors_parallel(
-    tensors: &[&TensorData],
+    tensors: &[(&TensorData, &str)],
     base_cache: Option<&BaseCache>,
     compression: &CompressionAlgo,
     delta_max_ratio: f64,
@@ -721,9 +743,10 @@ pub fn process_tensors_parallel(
 
     tensors
         .par_iter()
-        .map(|tensor| {
-            process_tensor(
+        .map(|&(tensor, hash)| {
+            process_hashed_tensor(
                 tensor,
+                Some(hash),
                 base_cache,
                 compression,
                 delta_max_ratio,
@@ -779,10 +802,38 @@ mod tests {
             td("head.weight", shared, "float32"),
         ];
 
-        let plan = dedup_plan(&tensors);
+        let (plan, _) = dedup_plan(&tensors);
         assert_eq!(plan[0], None, "first occurrence holds the bytes");
         assert_eq!(plan[1], None, "distinct tensor is stored on its own");
         assert_eq!(plan[2].as_deref(), Some("token_emb.weight"));
+    }
+
+    /// The hash `dedup_plan` took is the stored tensor's when nothing casts
+    /// it, so it is not taken twice (GPU-605); a cast changes the bytes, and
+    /// the hash is then of what is stored.
+    #[test]
+    fn the_dedup_hash_is_reused_unless_a_cast_changes_the_bytes() {
+        let compression = CompressionAlgo::Zstd { level: 1 };
+        let tensors = vec![td("w", noise(64_000, 0x55), "float32")];
+        let (_, hashes) = dedup_plan(&tensors);
+        assert_eq!(hashes[0], hash_hex(&tensors[0].data));
+
+        let uncast =
+            process_hashed_tensor(&tensors[0], Some("from-dedup"), None, &compression, 0.95, &DTypePolicy::none())
+                .unwrap();
+        assert_eq!(uncast.entry.hash_raw, "from-dedup", "the bytes were hashed again");
+
+        let cast = process_hashed_tensor(
+            &tensors[0],
+            Some("from-dedup"),
+            None,
+            &compression,
+            0.95,
+            &DTypePolicy::uniform(DType::BFloat16),
+        )
+        .unwrap();
+        let (stored, _, _) = cast::cast_tensor(&tensors[0].data, "float32", &DType::BFloat16).unwrap();
+        assert_eq!(cast.entry.hash_raw, hash_hex(&stored), "a cast tensor kept the hash of its uncast bytes");
     }
 
     #[test]
@@ -799,7 +850,7 @@ mod tests {
             td("tiny_b", vec![1u8; 64], "float32"),
         ];
 
-        let plan = dedup_plan(&tensors);
+        let (plan, _) = dedup_plan(&tensors);
         assert_eq!(plan[1], None, "different dtype must not alias");
         assert_eq!(plan[3], None, "tiny tensors are not aliased");
     }
