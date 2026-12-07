@@ -16,6 +16,10 @@
   upload sent its parts one after another on one connection. A part is now
   read while the previous four are in flight, and the upload is still
   aborted on any failure.
+- **An S3 read allocates its buffer once (GPU-611).** `get` grew the buffer
+  by doubling up to the object's size, so a multi-GB pack briefly held the
+  old buffer beside one twice its size at every step. It now reserves the
+  `Content-Length` up front.
 
 ## 0.4.12 — 2026-12-07
 

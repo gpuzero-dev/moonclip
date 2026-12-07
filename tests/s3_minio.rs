@@ -116,6 +116,17 @@ s3_test!(round_trips_binary_data, store, {
     assert_eq!(got, payload);
 });
 
+s3_test!(a_read_is_sized_from_the_answer, store, {
+    // GPU-611: the buffer is allocated once, at the length the service gives,
+    // rather than doubled up to it - on a multi-GB pack each doubling held
+    // the old buffer beside one twice its size.
+    let payload: Vec<u8> = (0..=255u8).cycle().take(3 * 1024 * 1024 + 7).collect();
+    store.put("a/sized.pack", &payload).unwrap();
+    let got = store.get("a/sized.pack").unwrap();
+    assert!(got == payload);
+    assert_eq!(got.capacity(), payload.len(), "the read grew its buffer instead of sizing it");
+});
+
 s3_test!(reads_a_byte_range, store, {
     // The save path reads base tensors out of a pack by range. If the S3
     // backend ignored the Range header it would return the whole object and

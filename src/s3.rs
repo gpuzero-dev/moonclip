@@ -1027,7 +1027,15 @@ impl StorageBackend for S3Storage {
 
         use std::io::Read;
 
+        // Sized from Content-Length up front (GPU-611): grown by doubling, a
+        // multi-GB pack passed through every power of two below it, each
+        // step briefly holding the old buffer and one twice its size. A
+        // length no allocation can satisfy is not trusted: the read then
+        // grows as before, and fails only if the bytes really come.
         let mut buf = Vec::new();
+        if let Some(len) = resp.body().content_length() {
+            let _ = buf.try_reserve_exact(usize::try_from(len).unwrap_or(usize::MAX));
+        }
         resp.into_body()
             .into_reader()
             .read_to_end(&mut buf)
