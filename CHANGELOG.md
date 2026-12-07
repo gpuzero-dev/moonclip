@@ -23,6 +23,14 @@
   load failed. `save()` and `flatten_state_dict` now raise `ValueError` naming
   the tensor, before anything is written; for a quantized one, the error says
   to save `dequantize()`.
+- **A pin holds the snapshot it was made on, not every snapshot at its step
+  (GPU-602).** A pinned snapshot outlives a rewind, so the step it holds is
+  written again beside it, and `pins.json`, a list of steps, pinned the new
+  write too. The file now names snapshots by id and is sealed with a checksum
+  like the manifest. `pin(step)` takes the newest snapshot at the step and
+  `unpin(step)` releases all of them. A `pins.json` of steps from an older
+  Moonclip is read as the newest snapshot at each step and written again as
+  ids at the next pin.
 
 ## 0.4.10 — 2026-12-07
 

@@ -226,7 +226,7 @@ fn serialization(e: serde_json::Error) -> MoonclipError {
 
 /// `json` with its checksum line. Compact JSON holds no newline, so the
 /// last one in the file is always the seal's.
-fn seal(mut json: Vec<u8>) -> Vec<u8> {
+pub(crate) fn seal(mut json: Vec<u8>) -> Vec<u8> {
     let hash = hash_hex(&json);
     json.extend_from_slice(SEAL);
     json.extend_from_slice(hash.as_bytes());
@@ -236,7 +236,7 @@ fn seal(mut json: Vec<u8>) -> Vec<u8> {
 /// The JSON of a stored file, checked against its seal. A file without one
 /// is accepted only where `required` is false: a version 3 index or
 /// `ranks.json`, written before there were seals.
-fn unseal<'a>(data: &'a [u8], what: &str, required: bool) -> Result<&'a [u8]> {
+pub(crate) fn unseal<'a>(data: &'a [u8], what: &str, required: bool) -> Result<&'a [u8]> {
     // Trailing zeros: the local store pads what it writes to a page.
     let end = data.iter().rposition(|&b| b != 0).map(|i| i + 1).unwrap_or(0);
     let data = &data[..end];

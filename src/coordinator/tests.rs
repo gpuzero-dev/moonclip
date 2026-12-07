@@ -1531,6 +1531,91 @@ fn a_pin_survives_reopening_the_store() {
     assert_eq!(reopened.pinned_steps(), vec![7]);
 }
 
+/// The pinned snapshots at `step`, as the manifest has them, oldest first.
+fn pinned_at(coord: &Coordinator, step: u64) -> Vec<bool> {
+    let manifest = coord.core.lock_manifest();
+    manifest.snapshots.iter().filter(|s| s.step == step && s.finalized).map(|s| s.pinned).collect()
+}
+
+fn pin_config() -> CoordinatorConfig {
+    CoordinatorConfig {
+        world_size: 1,
+        rank: 0,
+        compression: CompressionAlgo::Zstd { level: 1 },
+        delta_max_ratio: 0.95,
+        ..Default::default()
+    }
+}
+
+/// A pinned snapshot outlives a rewind, so the step it holds is written a
+/// second time beside it. A pin names a snapshot, not a step: the new write
+/// is not pinned by the old pin, and an unpin of the step releases both
+/// (GPU-602). With `pins.json` of steps, the next save pinned both.
+#[test]
+fn a_pin_holds_its_snapshot_not_the_step_a_rewind_writes_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let storage: Arc<dyn StorageBackend> = Arc::new(LocalStorage::new(dir.path()).unwrap());
+    let coord = Coordinator::new(storage, pin_config()).unwrap();
+    for step in 1..=3u64 {
+        coord.save(step, evolving_state(step), HashMap::new()).unwrap();
+    }
+    coord.flush().unwrap();
+    assert!(coord.pin(3).unwrap());
+
+    // The rewind: back to 2, then 3 again.
+    for step in 2..=4u64 {
+        coord.save(step, evolving_state(step + 100), HashMap::new()).unwrap();
+    }
+    coord.flush().unwrap();
+    assert_eq!(pinned_at(&coord, 3), vec![true, false], "the rewound step's new write was pinned");
+    assert_eq!(coord.pinned_steps(), vec![3]);
+
+    assert!(coord.unpin(3).unwrap());
+    assert_eq!(pinned_at(&coord, 3), vec![false, false], "an unpin of the step left one held");
+    coord.save(5, evolving_state(5), HashMap::new()).unwrap();
+    coord.flush().unwrap();
+    assert!(coord.pinned_steps().is_empty());
+}
+
+/// `pins.json` is sealed like the manifest: a damaged file is an error, not
+/// whatever it happens to parse to.
+#[test]
+fn a_damaged_pins_file_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let storage: Arc<dyn StorageBackend> = Arc::new(LocalStorage::new(dir.path()).unwrap());
+    let coord = Coordinator::new(Arc::clone(&storage), pin_config()).unwrap();
+    coord.save(1, evolving_state(1), HashMap::new()).unwrap();
+    coord.flush().unwrap();
+    assert!(coord.pin(1).unwrap());
+
+    let mut bytes = storage.get(PINS_FILE).unwrap();
+    let at = bytes.iter().position(|&b| b == b'-').expect("a uuid in the file");
+    bytes[at] = b'x';
+    storage.put(PINS_FILE, &bytes).unwrap();
+    assert!(matches!(coord.pin(1), Err(MoonclipError::IntegrityError { .. })));
+}
+
+/// A store whose `pins.json` an older Moonclip wrote, as a list of steps,
+/// keeps its pins: each step stands for the newest snapshot there, and the
+/// next pin writes the file again as ids.
+#[test]
+fn a_pins_file_of_steps_is_read_as_the_newest_snapshot_at_each() {
+    let dir = tempfile::tempdir().unwrap();
+    let storage: Arc<dyn StorageBackend> = Arc::new(LocalStorage::new(dir.path()).unwrap());
+    let coord = Coordinator::new(Arc::clone(&storage), pin_config()).unwrap();
+    for step in 1..=3u64 {
+        coord.save(step, evolving_state(step), HashMap::new()).unwrap();
+    }
+    coord.flush().unwrap();
+    storage.put(PINS_FILE, b"[2]").unwrap();
+
+    assert_eq!(coord.pinned_steps(), vec![2]);
+    assert!(coord.pin(3).unwrap());
+    assert_eq!(coord.pinned_steps(), vec![2, 3]);
+    let written = storage.get(PINS_FILE).unwrap();
+    assert!(crate::manifest_io::unseal(&written, PINS_FILE, true).is_ok(), "the file was not written again sealed");
+}
+
 /// A snapshot announced and never finished by a process that died does not
 /// stay "in progress" across a restart, where it held every merge back.
 #[test]

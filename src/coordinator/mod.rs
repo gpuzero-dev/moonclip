@@ -1656,23 +1656,26 @@ impl Core {
 
     /// Keep - or stop keeping - the snapshot at `step`, whatever retention says.
     ///
-    /// Returns whether a snapshot was found to change. A step can appear twice
-    /// if a run was restarted and rewrote it; the newest write is the one a
-    /// resume takes, so it is the one pinned.
+    /// Returns whether a snapshot at `step` was found. A step can appear twice
+    /// if a run was rewound and rewrote it: a pinned snapshot outlives the
+    /// rewind, so the old write stays beside the new. Pinning takes the newest,
+    /// the one a resume reads; unpinning releases every snapshot at `step`,
+    /// since a pin made before the rewind is held no less and only the step
+    /// can still name it (GPU-602).
     fn set_pinned(&self, step: u64, pinned: bool) -> Result<bool> {
         let mut manifest = self.lock_manifest();
-        let target = manifest
-            .snapshots
-            .iter()
-            .rev()
-            .find(|s| s.step == step && s.finalized)
-            .map(|s| s.id);
-        let Some(id) = target else {
-            return Ok(false);
+        let mut at_step = manifest.snapshots.iter().filter(|s| s.step == step && s.finalized);
+        let targets: Vec<Uuid> = if pinned {
+            at_step.next_back().map(|s| s.id).into_iter().collect()
+        } else {
+            at_step.map(|s| s.id).collect()
         };
+        if targets.is_empty() {
+            return Ok(false);
+        }
         let mut changed = false;
         for snapshot in manifest.snapshots.iter_mut() {
-            if snapshot.id == id && snapshot.pinned != pinned {
+            if targets.contains(&snapshot.id) && snapshot.pinned != pinned {
                 snapshot.pinned = pinned;
                 changed = true;
             }
@@ -1686,40 +1689,61 @@ impl Core {
         // another process with this store open reads, and its own manifest -
         // held in memory, written whole at its next save - would otherwise
         // erase the pin without ever having seen it.
-        let mut steps = match self.read_pins()? {
-            Some(steps) => steps,
-            None => manifest.snapshots.iter().filter(|s| s.pinned && s.finalized).map(|s| s.step).collect(),
+        let mut ids = match self.read_pins(&manifest)? {
+            Some(ids) => ids,
+            None => manifest.snapshots.iter().filter(|s| s.pinned && s.finalized).map(|s| s.id).collect(),
         };
-        steps.retain(|s| *s != step);
+        ids.retain(|id| !targets.contains(id));
         if pinned {
-            steps.push(step);
+            ids.extend(&targets);
         }
-        steps.sort_unstable();
-        steps.dedup();
-        self.write_pins(&steps)?;
+        ids.sort_unstable();
+        ids.dedup();
+        self.write_pins(&ids)?;
         Ok(true)
     }
 
-    /// The pinned steps as ``pins.json`` has them, or ``None`` for a store
-    /// that predates the file - whose pins are only the manifest's flags.
-    fn read_pins(&self) -> Result<Option<Vec<u64>>> {
-        match self.storage.get(PINS_FILE) {
-            // Local storage pads files to a page with zeros, as it does the
-            // manifest; the JSON is what comes before them.
-            Ok(bytes) => {
+    /// The pinned snapshots as ``pins.json`` has them, or ``None`` for a
+    /// store that predates the file - whose pins are only the manifest's
+    /// flags.
+    ///
+    /// The file names snapshots by id and is sealed like the manifest
+    /// (GPU-602). Until 0.4.11 it named steps, unsealed: a step pinned two
+    /// snapshots once a rewind rewrote it, and a damaged file read as
+    /// whatever it parsed to. A file of steps is still read, each step as the
+    /// newest snapshot there, which is the one that pin was made for, and is
+    /// written back as ids at the next pin; without that, a fork made before
+    /// would lose the step it starts from to the parent's retention.
+    fn read_pins(&self, manifest: &Manifest) -> Result<Option<Vec<Uuid>>> {
+        let bytes = match self.storage.get(PINS_FILE) {
+            Ok(bytes) => bytes,
+            Err(MoonclipError::NotFound(_)) => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        let serialization = |e: serde_json::Error| MoonclipError::Serialization(format!("{PINS_FILE}: {e}"));
+        match crate::manifest_io::unseal(&bytes, PINS_FILE, true) {
+            Ok(body) => serde_json::from_slice::<Vec<Uuid>>(body).map(Some).map_err(serialization),
+            Err(MoonclipError::IntegrityError { actual, .. }) if actual == "none" => {
+                // No seal at all: the file of steps. Local storage pads what it
+                // writes to a page with zeros; the JSON is what comes before.
                 let end = bytes.iter().rposition(|&b| b != 0).map(|i| i + 1).unwrap_or(0);
-                serde_json::from_slice::<Vec<u64>>(&bytes[..end])
-                    .map(Some)
-                    .map_err(|e| MoonclipError::Serialization(e.to_string()))
+                let steps: Vec<u64> = serde_json::from_slice(&bytes[..end]).map_err(serialization)?;
+                Ok(Some(
+                    steps
+                        .into_iter()
+                        .filter_map(|step| {
+                            manifest.snapshots.iter().rev().find(|s| s.step == step && s.finalized).map(|s| s.id)
+                        })
+                        .collect(),
+                ))
             }
-            Err(MoonclipError::NotFound(_)) => Ok(None),
             Err(e) => Err(e),
         }
     }
 
-    fn write_pins(&self, steps: &[u64]) -> Result<()> {
-        let json = serde_json::to_vec(steps).map_err(|e| MoonclipError::Serialization(e.to_string()))?;
-        self.storage.put(PINS_FILE, &json)
+    fn write_pins(&self, ids: &[Uuid]) -> Result<()> {
+        let json = serde_json::to_vec(ids).map_err(|e| MoonclipError::Serialization(e.to_string()))?;
+        self.storage.put(PINS_FILE, &crate::manifest_io::seal(json))
     }
 
     /// Bring the manifest's pin flags in line with ``pins.json``.
@@ -1730,11 +1754,11 @@ impl Core {
     /// When the file exists it decides - an unpin from elsewhere counts as
     /// much as a pin - and when it does not, the manifest's flags stand.
     fn sync_pins(&self, manifest: &mut Manifest) -> Result<()> {
-        let Some(steps) = self.read_pins()? else {
+        let Some(ids) = self.read_pins(manifest)? else {
             return Ok(());
         };
         for snapshot in manifest.snapshots.iter_mut().filter(|s| s.finalized) {
-            snapshot.pinned = steps.contains(&snapshot.step);
+            snapshot.pinned = ids.contains(&snapshot.id);
         }
         Ok(())
     }
