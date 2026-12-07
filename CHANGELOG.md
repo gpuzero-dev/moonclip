@@ -1,6 +1,10 @@
 # Changelog
 
-## Unreleased
+## 0.4.11 — 2026-12-07
+
+A store where 0.4.11 has pinned a snapshot has a `pins.json` that 0.4.10
+and older cannot read, and they fail on it: every process on the store, a
+fork included, moves to 0.4.11 together.
 
 ### Fixed
 
