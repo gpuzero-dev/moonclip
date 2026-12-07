@@ -59,6 +59,23 @@ pub trait StorageBackend: Send + Sync {
         self.put(rel_path, data)
     }
 
+    /// [`put_exact`](Self::put_exact) of a file of `size` bytes that `fill`
+    /// produces piece by piece, so a backend that can write as they arrive
+    /// never holds the whole of it (GPU-610). The remote sync copies a pack
+    /// this way; it used to read one whole, tens of gigabytes on a large
+    /// model, beside a run that needed the memory. The default gathers the
+    /// pieces and makes one `put_exact`.
+    fn put_exact_streamed(
+        &self,
+        rel_path: &str,
+        _size: u64,
+        fill: &mut dyn FnMut(&mut dyn PartSink) -> Result<()>,
+    ) -> Result<()> {
+        let mut sink = BufferedSink(Vec::new());
+        fill(&mut sink)?;
+        self.put_exact(rel_path, &sink.0)
+    }
+
     /// Read bytes from the given relative path.
     fn get(&self, rel_path: &str) -> Result<Vec<u8>>;
 
@@ -425,7 +442,7 @@ pub trait PartSink {
 
 /// The sink a backend without a streamed write gets: the bytes gather in
 /// memory and go out in one `put_parts` once the writer is done.
-struct BufferedSink(Vec<u8>);
+pub(crate) struct BufferedSink(pub(crate) Vec<u8>);
 
 impl PartSink for BufferedSink {
     fn append(&mut self, bytes: &[u8]) -> Result<()> {
@@ -572,6 +589,15 @@ impl StorageBackend for LocalStorage {
 
     fn put_exact(&self, rel_path: &str, data: &[u8]) -> Result<()> {
         self.write_parts(rel_path, &[data], 0)
+    }
+
+    fn put_exact_streamed(
+        &self,
+        rel_path: &str,
+        _size: u64,
+        fill: &mut dyn FnMut(&mut dyn PartSink) -> Result<()>,
+    ) -> Result<()> {
+        self.write_atomic(rel_path, 0, fill)
     }
 
     fn get(&self, rel_path: &str) -> Result<Vec<u8>> {

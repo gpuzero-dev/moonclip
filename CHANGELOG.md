@@ -1,5 +1,22 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- **The remote sync copies a pack a piece at a time (GPU-610).** It read
+  every file whole before writing it, so a 10 GB pack was 10 GB more held on
+  a node that may already keep a base of that size for the next delta. A
+  file over 16 MiB is now read and written 16 MiB at a time, and holds
+  128 MiB of the sync's memory budget, whatever its size. The new
+  `StorageBackend::put_exact_streamed` is what a backend overrides to write
+  such a copy as it arrives; by default the pieces are gathered and written
+  with `put_exact`.
+- **The parts of an S3 upload go up four at a time (GPU-610).** A multipart
+  upload sent its parts one after another on one connection. A part is now
+  read while the previous four are in flight, and the upload is still
+  aborted on any failure.
+
 ## 0.4.12 — 2026-12-07
 
 ### Changed

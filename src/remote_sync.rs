@@ -112,12 +112,22 @@ pub(crate) const TRANSFERS: usize = 8;
 
 /// The most bytes a sync holds in memory across the files it is copying.
 ///
-/// A file is read whole before it is written, and a pack is one rank's whole
-/// checkpoint, tens of gigabytes on a large model: eight of those at once is
-/// not a speed-up but an out-of-memory kill. Small files share this; a file
-/// as large as this, or of a size the listing did not give, is copied alone,
-/// which is how every file was copied before.
+/// A small file is read whole before it is written, and eight of them at once
+/// share this. A file larger than [`COPY_PIECE`] is copied a piece at a time
+/// and counts as [`STREAMED_HOLD`]; one of a size the listing did not give is
+/// read whole, so it counts as all of this and is copied alone.
 pub(crate) const IN_FLIGHT_BYTES: u64 = 1 << 30;
+
+/// A file larger than this is read and written a piece of this size at a time
+/// (GPU-610). It used to be read whole: a pack is one rank's whole checkpoint,
+/// ten gigabytes on a node of thirty-two that may already hold a base of that
+/// size for the next delta, and the copy took it close to an OOM kill.
+const COPY_PIECE: usize = if cfg!(test) { 64 << 10 } else { 16 << 20 };
+
+/// What a streamed copy holds at once: the piece being read, the part being
+/// filled and the parts going up, which on S3 is
+/// `s3::PART_UPLOADS` of them.
+const STREAMED_HOLD: u64 = 128 << 20;
 
 /// The one file that must never reach a destination ahead of the data it
 /// names.
@@ -1013,7 +1023,7 @@ pub(crate) fn copy_files(
         };
         // Held until the copy is written, read included. A size the listing
         // did not give is taken as the whole budget: that file goes alone.
-        let _held = memory.take(size.unwrap_or(budget));
+        let _held = memory.take(size.map_or(budget, |s| s.min(STREAMED_HOLD)));
 
         // A file listed a moment ago can be gone by now: retention and the
         // merger delete on their own threads, while this walk runs. It was
@@ -1026,10 +1036,15 @@ pub(crate) fn copy_files(
         //
         // Exact: a copy is the file as it was, not as this side would have
         // written it (see `StorageBackend::put_exact`).
-        let copied = match from.get(file) {
-            Ok(data) => to.put_exact(file, &data).map(|()| true),
-            Err(MoonclipError::NotFound(_)) => Ok(false),
-            Err(e) => Err(e),
+        let copied = match size {
+            Some(size) if *size > COPY_PIECE as u64 => {
+                copy_streamed(from.as_ref(), to.as_ref(), file, *size)
+            }
+            _ => match from.get(file) {
+                Ok(data) => to.put_exact(file, &data).map(|()| true),
+                Err(MoonclipError::NotFound(_)) => Ok(false),
+                Err(e) => Err(e),
+            },
         };
         match copied {
             Ok(true) => synced.fetch_add(1, Ordering::Relaxed),
@@ -1058,6 +1073,45 @@ pub(crate) fn copy_files(
         return Err(e);
     }
     Ok((synced.into_inner(), vanished.into_inner()))
+}
+
+/// One file of `size` bytes copied a [`COPY_PIECE`] at a time: true once it
+/// is written, false if it was gone before or while it was read, which leaves
+/// nothing under its name at the destination.
+///
+/// The size is the listing's, and reading stops there: S3 answers a range
+/// that starts at the end of an object with an error, not an empty body.
+fn copy_streamed(
+    from: &dyn StorageBackend,
+    to: &dyn StorageBackend,
+    file: &str,
+    size: u64,
+) -> Result<bool> {
+    let mut gone = false;
+    let mut note = |e: MoonclipError| {
+        gone = matches!(e, MoonclipError::NotFound(_));
+        e
+    };
+    let written = to.put_exact_streamed(file, size, &mut |sink| {
+        let reader = from.open_ranged(file).map_err(&mut note)?;
+        let mut offset = 0u64;
+        while offset < size {
+            let want = COPY_PIECE.min(usize::try_from(size - offset).unwrap_or(COPY_PIECE));
+            let piece = crate::storage::read_range(from, reader.as_deref(), file, offset, want)
+                .map_err(&mut note)?;
+            sink.append(&piece)?;
+            if piece.len() < want {
+                break;
+            }
+            offset += piece.len() as u64;
+        }
+        Ok(())
+    });
+    match written {
+        Ok(()) => Ok(true),
+        Err(MoonclipError::NotFound(_)) if gone => Ok(false),
+        Err(e) => Err(e),
+    }
 }
 
 /// Bytes a sync may hold in memory at once, shared by its transfers.
@@ -2415,6 +2469,65 @@ mod tests {
         let (count, bytes) = *watched.most_at_once.lock().unwrap();
         assert!(count > 1, "the transfers never overlapped");
         assert!(bytes <= 350, "{bytes} bytes in flight against a budget of 350");
+    }
+
+    /// A source that refuses to read a file whole and keeps the largest piece
+    /// it was asked for.
+    struct PiecesOnly {
+        inner: Arc<dyn StorageBackend>,
+        largest: Mutex<usize>,
+    }
+
+    impl StorageBackend for PiecesOnly {
+        fn put(&self, rel_path: &str, data: &[u8]) -> Result<()> {
+            self.inner.put(rel_path, data)
+        }
+        fn get(&self, rel_path: &str) -> Result<Vec<u8>> {
+            Err(MoonclipError::Storage(format!("{rel_path} was read whole")))
+        }
+        fn get_range(&self, rel_path: &str, offset: u64, len: usize) -> Result<Vec<u8>> {
+            let mut largest = self.largest.lock().unwrap();
+            *largest = (*largest).max(len);
+            self.inner.get_range(rel_path, offset, len)
+        }
+        fn exists(&self, rel_path: &str) -> Result<bool> {
+            self.inner.exists(rel_path)
+        }
+        fn delete(&self, rel_path: &str) -> Result<()> {
+            self.inner.delete(rel_path)
+        }
+        fn list(&self, prefix: &str) -> Result<Vec<String>> {
+            self.inner.list(prefix)
+        }
+    }
+
+    /// GPU-610: a file larger than a piece is copied a piece at a time and
+    /// arrives byte for byte - unpadded on a store that pads its own writes;
+    /// one gone before it is read is counted as vanished and leaves nothing.
+    #[test]
+    fn a_large_file_is_copied_a_piece_at_a_time() {
+        let src_dir = tempfile::tempdir().unwrap();
+        let dst_dir = tempfile::tempdir().unwrap();
+        let inner: Arc<dyn StorageBackend> =
+            Arc::new(LocalStorage::new_unaligned(src_dir.path()).unwrap());
+        // Padded to a page, like the store a download lands in.
+        let dst: Arc<dyn StorageBackend> = Arc::new(LocalStorage::new(dst_dir.path()).unwrap());
+        let data: Vec<u8> = (0..COPY_PIECE * 4 + 1001).map(|i| (i * 7 % 251) as u8).collect();
+        inner.put("snapshots/s1/rank_0.pack", &data).unwrap();
+        let source = Arc::new(PiecesOnly { inner, largest: Mutex::new(0) });
+        let from: Arc<dyn StorageBackend> = Arc::clone(&source) as _;
+        let size = data.len() as u64;
+        let files = vec![
+            ("snapshots/s1/rank_0.pack".to_string(), Some(size)),
+            ("snapshots/s2/rank_0.pack".to_string(), Some(size)),
+        ];
+
+        let (synced, vanished) = copy_files(&from, &dst, &files, 2, IN_FLIGHT_BYTES).unwrap();
+
+        assert_eq!((synced, vanished), (1, 1));
+        assert!(dst.get("snapshots/s1/rank_0.pack").unwrap() == data, "the copy is not the file");
+        assert!(!dst.exists("snapshots/s2/rank_0.pack").unwrap());
+        assert_eq!(*source.largest.lock().unwrap(), COPY_PIECE);
     }
 
     /// A file of unknown size takes the whole budget, so it is written alone:

@@ -61,7 +61,9 @@ use hmac::{Hmac, KeyInit, Mac};
 use sha2::{Digest, Sha256};
 
 use crate::error::{Result, MoonclipError};
-use crate::storage::StorageBackend;
+use crate::storage::{BufferedSink, PartSink, StorageBackend};
+use std::borrow::Cow;
+use std::sync::Mutex;
 
 // ─── S3 Configuration ───────────────────────────────────────────────
 
@@ -334,6 +336,19 @@ const MIN_PART_SIZE: usize = 16 * 1024 * 1024;
 /// S3's limit on parts per upload.
 const MAX_PARTS: usize = 10_000;
 
+/// What makes the parts of a multipart upload: it hands each, in order, to
+/// the function it is given, which fails once the upload has.
+type Producer<'p, 'd> = &'p mut dyn FnMut(&mut dyn FnMut(Cow<'d, [u8]>) -> Result<()>) -> Result<()>;
+
+/// Parts of one multipart upload in flight at once (GPU-610).
+///
+/// They went up one after another, each waiting out its own round trip, so a
+/// large checkpoint moved at what one connection gives - on a far bucket a few
+/// MB/s, the whole of which a GPU spent idle at the end of a run. Each part
+/// in flight is held in memory, so this is also the multiple of the part size
+/// an upload holds.
+const PART_UPLOADS: usize = 4;
+
 /// Part size for an object of `total` bytes.
 ///
 /// Grows with the object so the part count stays under [`MAX_PARTS`]: at the
@@ -547,6 +562,24 @@ impl S3Storage {
     /// them, and the bill keeps counting. So every way out of here other than
     /// success goes through `AbortMultipartUpload`.
     pub fn put_multipart(&self, rel_path: &str, data: &[u8]) -> Result<()> {
+        let size = part_size_for(data.len());
+        self.multipart(rel_path, &mut |send| {
+            for chunk in data.chunks(size) {
+                send(Cow::Borrowed(chunk))?;
+            }
+            Ok(())
+        })
+    }
+
+    /// A multipart upload of the parts `produce` hands to the function it is
+    /// given, in order, each the same size but the last (R2 refuses anything
+    /// else). Started here, completed here, and aborted on every other way
+    /// out: see [`Self::put_multipart`].
+    fn multipart<'d>(
+        &self,
+        rel_path: &str,
+        produce: Producer<'_, 'd>,
+    ) -> Result<()> {
         let key = &self.config.object_key(rel_path);
         let created = self.do_request("POST", key, None, &[("uploads", "")])?;
         let body = created
@@ -557,7 +590,7 @@ impl S3Storage {
             MoonclipError::Storage("S3 multipart start returned no UploadId".into())
         })?;
 
-        match self.upload_parts(key, data, &upload_id) {
+        match self.upload_parts(key, &upload_id, produce) {
             Ok(()) => Ok(()),
             Err(e) => {
                 // Reported at most as a second line: the upload's failure is
@@ -660,29 +693,85 @@ impl S3Storage {
 
     /// The parts themselves, and the completion that makes them an object.
     ///
-    /// Split out so [`Self::put_multipart`] has exactly one place to abort
+    /// Split out so [`Self::multipart`] has exactly one place to abort
     /// from: every error in here leaves the upload started.
-    fn upload_parts(&self, key: &str, data: &[u8], upload_id: &str) -> Result<()> {
-        let size = part_size_for(data.len());
+    ///
+    /// The parts go up on [`PART_UPLOADS`] threads of their own while
+    /// `produce` makes the next one on this thread, which waits whenever all
+    /// of them are busy: plain threads doing HTTP, never the rayon pool.
+    /// S3 takes the parts in any order; the completion lists them by number.
+    fn upload_parts<'d>(
+        &self,
+        key: &str,
+        upload_id: &str,
+        produce: Producer<'_, 'd>,
+    ) -> Result<()> {
+        let etags: Mutex<Vec<(usize, String)>> = Mutex::new(Vec::new());
+        let failure: Mutex<Option<MoonclipError>> = Mutex::new(None);
+        // A rendezvous: a part is handed over only to an uploader free to
+        // send it, so no more than one is ever waiting in memory beside them.
+        let (parts, queue) = std::sync::mpsc::sync_channel::<(usize, Cow<'d, [u8]>)>(0);
+        let queue = Mutex::new(queue);
+
+        let produced = std::thread::scope(|scope| {
+            for _ in 0..PART_UPLOADS {
+                scope.spawn(|| loop {
+                    let Ok((number, part)) = queue.lock().unwrap().recv() else {
+                        return;
+                    };
+                    // After a failure the rest are taken and dropped rather
+                    // than left: an uploader that stopped receiving could
+                    // leave the producer waiting on a hand-over forever.
+                    if failure.lock().unwrap().is_some() {
+                        continue;
+                    }
+                    match self.upload_part(key, upload_id, number, &part) {
+                        Ok(etag) => etags.lock().unwrap().push((number, etag)),
+                        Err(e) => {
+                            failure.lock().unwrap().get_or_insert(e);
+                        }
+                    }
+                });
+            }
+
+            // Dropped at the end of this closure, which is what lets the
+            // uploaders see the last part has been handed out.
+            let parts = parts;
+            let count = std::cell::Cell::new(0);
+            let mut send = |part: Cow<'d, [u8]>| -> Result<()> {
+                if failure.lock().unwrap().is_some() {
+                    return Err(MoonclipError::Storage("a part of the upload failed".into()));
+                }
+                count.set(count.get() + 1);
+                parts.send((count.get(), part)).map_err(|_| {
+                    MoonclipError::Storage("the part uploads stopped early".into())
+                })
+            };
+            produce(&mut send)?;
+            // S3 refuses a completion without parts: an empty object is one
+            // empty part.
+            if count.get() == 0 {
+                send(Cow::Borrowed(&[]))?;
+            }
+            Ok::<usize, MoonclipError>(count.get())
+        });
+
+        // A part's own failure is the cause; `produce` stopping because of it
+        // only reports that it stopped.
+        if let Some(e) = failure.into_inner().unwrap_or_else(|p| p.into_inner()) {
+            return Err(e);
+        }
+        let count = produced?;
+        let mut etags = etags.into_inner().unwrap_or_else(|p| p.into_inner());
+        if etags.len() != count {
+            return Err(MoonclipError::Storage(format!(
+                "S3 multipart upload of {key}: {} of {count} parts went up",
+                etags.len()
+            )));
+        }
+        etags.sort_unstable();
         let mut completed = String::from("<CompleteMultipartUpload>");
-
-        for (index, chunk) in data.chunks(size).enumerate() {
-            let number = index + 1;
-            let response = self.do_request(
-                "PUT",
-                key,
-                Some(chunk),
-                &[
-                    ("partNumber", number.to_string().as_str()),
-                    ("uploadId", upload_id),
-                ],
-            )?;
-
-            // The ETag identifies the part in the completion, and S3 rejects
-            // the whole upload if one is missing or wrong.
-            let etag = etag_of(&response).ok_or_else(|| {
-                MoonclipError::Storage(format!("S3 part {number} came back without an ETag"))
-            })?;
+        for (number, etag) in &etags {
             let _ = write!(
                 completed,
                 "<Part><PartNumber>{number}</PartNumber><ETag>{etag}</ETag></Part>"
@@ -711,6 +800,23 @@ impl S3Storage {
             )));
         }
         Ok(())
+    }
+
+    /// One part of a multipart upload, and the ETag that names it in the
+    /// completion: S3 rejects the whole upload if one is missing or wrong.
+    fn upload_part(&self, key: &str, upload_id: &str, number: usize, part: &[u8]) -> Result<String> {
+        let response = self.do_request(
+            "PUT",
+            key,
+            Some(part),
+            &[
+                ("partNumber", number.to_string().as_str()),
+                ("uploadId", upload_id),
+            ],
+        )?;
+        etag_of(&response).map(str::to_string).ok_or_else(|| {
+            MoonclipError::Storage(format!("S3 part {number} came back without an ETag"))
+        })
     }
 
     /// GET with a byte range, which is what a pack read wants.
@@ -805,6 +911,46 @@ fn answered(
     }
 }
 
+/// The sink of a streamed multipart upload: bytes gather until they make a
+/// part, which is handed to the uploaders and dropped here.
+struct PartedSink<'s> {
+    part_size: usize,
+    held: Vec<u8>,
+    /// Bytes already handed over, so out of reach of `overwrite`.
+    sent: u64,
+    send: &'s mut dyn FnMut(Cow<'static, [u8]>) -> Result<()>,
+}
+
+impl PartSink for PartedSink<'_> {
+    fn append(&mut self, mut bytes: &[u8]) -> Result<()> {
+        while !bytes.is_empty() {
+            let take = (self.part_size - self.held.len()).min(bytes.len());
+            self.held.extend_from_slice(&bytes[..take]);
+            bytes = &bytes[take..];
+            if self.held.len() == self.part_size {
+                let part = std::mem::replace(&mut self.held, Vec::with_capacity(self.part_size));
+                (self.send)(Cow::Owned(part))?;
+                self.sent += self.part_size as u64;
+            }
+        }
+        Ok(())
+    }
+
+    /// Only within the part not yet handed over: what has gone up cannot be
+    /// changed, and nothing that streams a copy goes back.
+    fn overwrite(&mut self, offset: u64, bytes: &[u8]) -> Result<()> {
+        let start = offset
+            .checked_sub(self.sent)
+            .and_then(|s| usize::try_from(s).ok())
+            .filter(|s| s.saturating_add(bytes.len()) <= self.held.len())
+            .ok_or_else(|| {
+                MoonclipError::Storage("overwrite outside the part still held by an upload".into())
+            })?;
+        self.held[start..start + bytes.len()].copy_from_slice(bytes);
+        Ok(())
+    }
+}
+
 /// A response as ureq 3 gives it: the `http` crate's, with ureq's body.
 type Answer = ureq::http::Response<ureq::Body>;
 
@@ -837,6 +983,38 @@ impl StorageBackend for S3Storage {
         }
         self.do_request("PUT", &key, Some(data), &[])?;
         Ok(())
+    }
+
+    /// A part at a time, never the whole file (GPU-610): the remote sync used
+    /// to read a pack whole before writing it here, ten gigabytes held on a
+    /// node whose memory was already the run's. A file of one part or less
+    /// goes up in one `PUT`, as `put` would send it.
+    fn put_exact_streamed(
+        &self,
+        rel_path: &str,
+        size: u64,
+        fill: &mut dyn FnMut(&mut dyn PartSink) -> Result<()>,
+    ) -> Result<()> {
+        if size <= MIN_PART_SIZE as u64 {
+            let mut sink = BufferedSink(Vec::new());
+            fill(&mut sink)?;
+            return self.put(rel_path, &sink.0);
+        }
+        let part_size = part_size_for(usize::try_from(size).unwrap_or(usize::MAX));
+        self.multipart(rel_path, &mut |send| {
+            let mut sink = PartedSink {
+                part_size,
+                held: Vec::with_capacity(part_size),
+                sent: 0,
+                send,
+            };
+            fill(&mut sink)?;
+            if !sink.held.is_empty() {
+                let last = std::mem::take(&mut sink.held);
+                (sink.send)(Cow::Owned(last))?;
+            }
+            Ok(())
+        })
     }
 
     fn get(&self, rel_path: &str) -> Result<Vec<u8>> {
@@ -1242,6 +1420,26 @@ mod tests {
     ///
     /// The other three bounds are R2's documented limits, which for parts are
     /// the same numbers S3 uses: 5 MiB minimum, 5 GiB maximum, 10000 parts.
+    /// GPU-610: a streamed upload hands over parts all of one size, whatever
+    /// pieces the bytes arrive in, and only the part not yet handed over can
+    /// be rewritten.
+    #[test]
+    fn a_streamed_upload_cuts_equal_parts() {
+        let mut parts: Vec<Vec<u8>> = Vec::new();
+        let mut send = |part: Cow<'static, [u8]>| {
+            parts.push(part.into_owned());
+            Ok(())
+        };
+        let mut sink = PartedSink { part_size: 4, held: Vec::new(), sent: 0, send: &mut send };
+        sink.append(&[1, 2, 3]).unwrap();
+        sink.append(&[4, 5, 6, 7, 8, 9]).unwrap();
+        sink.overwrite(8, &[90]).unwrap();
+        assert!(sink.overwrite(3, &[0]).is_err(), "a part already handed over was rewritten");
+        assert!(sink.overwrite(8, &[0, 0]).is_err(), "an overwrite went past the end");
+        assert_eq!(sink.held, vec![90]);
+        assert_eq!(parts, vec![vec![1, 2, 3, 4], vec![5, 6, 7, 8]]);
+    }
+
     #[test]
     fn the_part_layout_satisfies_r2_as_well_as_s3() {
         const R2_MIN_PART: usize = 5 * 1024 * 1024;

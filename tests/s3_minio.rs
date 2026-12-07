@@ -371,6 +371,37 @@ s3_test!(a_finished_upload_leaves_nothing_holding_storage, store, {
     store.delete("tidy.pack").expect("deleting");
 });
 
+s3_test!(a_streamed_copy_goes_up_in_parts_and_leaves_nothing_behind, store, {
+    // GPU-610: the remote sync copies a pack a piece at a time, so the bucket
+    // side has to take it the same way - parts sent while the next is read,
+    // the object whole at the end, and a copy whose reading fails aborted
+    // rather than left as parts nobody can see.
+    let data = noisy(MULTIPART_BYTES);
+    let size = data.len() as u64;
+    store
+        .put_exact_streamed("streamed.pack", size, &mut |sink| {
+            for piece in data.chunks(5 * 1024 * 1024 + 3) {
+                sink.append(piece)?;
+            }
+            Ok(())
+        })
+        .expect("streamed upload");
+    let etag = store.etag("streamed.pack").expect("head").expect("an ETag");
+    assert!(etag.ends_with("-3"), "not three parts of 16 MiB: ETag {etag}");
+    assert!(store.get("streamed.pack").expect("reading it back") == data);
+
+    let failed = store.put_exact_streamed("failed.pack", size, &mut |sink| {
+        sink.append(&data[..20 * 1024 * 1024])?;
+        Err(moonclip::error::MoonclipError::NotFound("the source went away".into()))
+    });
+    assert!(matches!(failed, Err(moonclip::error::MoonclipError::NotFound(_))));
+    assert!(!store.exists("failed.pack").expect("checking"));
+    let dangling = store.list_multipart_uploads("").expect("listing multipart uploads");
+    assert!(dangling.is_empty(), "uploads left behind: {dangling:?}");
+
+    store.delete("streamed.pack").expect("deleting");
+});
+
 s3_test!(abandoning_an_upload_that_does_not_exist_is_answered, store, {
     // What this pins is that the request is well-formed — signed, with the
     // `uploadId` where the service expects it — and comes back rather than
@@ -458,6 +489,41 @@ s3_test!(a_store_can_be_pulled_back_from_the_bucket, store, {
     assert!(
         pack[7..].iter().all(|&b| b == 0),
         "the restored pack came back with something other than padding after it"
+    );
+});
+
+s3_test!(a_large_pack_goes_up_and_comes_back_a_piece_at_a_time, store, {
+    use moonclip::remote_sync::{RemoteSyncConfig, RemoteSyncer};
+    use moonclip::storage::LocalStorage;
+    use std::sync::Arc;
+
+    // GPU-610, both directions of the sync: a pack over one piece goes up as
+    // a multipart upload fed by ranged reads of the local file, and comes back
+    // by ranged reads of the object. Exactly two pieces, so the last read ends
+    // on the object's end, where a range starting there would be refused.
+    let remote: Arc<dyn StorageBackend> = Arc::new(store);
+    let dir = tempfile::tempdir().unwrap();
+    let local: Arc<dyn StorageBackend> =
+        Arc::new(LocalStorage::new_unaligned(dir.path()).unwrap());
+    let pack = noisy(32 * 1024 * 1024);
+    local.put("snapshots/s1/rank_0.pack", &pack).unwrap();
+    local.put("manifest.json", b"{\"snapshots\":[1]}").unwrap();
+
+    let mut syncer = RemoteSyncer::new(
+        Arc::clone(&local),
+        Arc::clone(&remote),
+        RemoteSyncConfig::default(),
+        Default::default(),
+    );
+    syncer.sync_now().expect("sync to a live bucket must succeed");
+    syncer.shutdown();
+
+    let back_dir = tempfile::tempdir().unwrap();
+    let back: Arc<dyn StorageBackend> = Arc::new(LocalStorage::new(back_dir.path()).unwrap());
+    assert!(moonclip::remote_sync::restore_from_remote(&back, &remote).expect("restoring"));
+    assert!(
+        back.get("snapshots/s1/rank_0.pack").unwrap() == pack,
+        "the pack came back different"
     );
 });
 
