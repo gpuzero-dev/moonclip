@@ -72,7 +72,7 @@ proptest! {
         let algo = level.map_or(CompressionAlgo::None, |level| CompressionAlgo::Zstd { level });
         let data = bytes(len, seed);
         let packed = compress(&data, &algo).unwrap();
-        prop_assert!(decompress(&packed, &algo).unwrap() == data);
+        prop_assert!(decompress(&packed, &algo, len as u64).unwrap() == data);
         let max = if data.is_empty() { 0 } else { prefix % (data.len() + 1) };
         let head = decompress_prefix(&packed, &algo, max).unwrap();
         prop_assert!(head == data[..max.min(head.len())] && head.len() == max, "prefix of {} gave {}", max, head.len());
@@ -90,7 +90,7 @@ proptest! {
             packed[at % n] ^= 1 << bit;
         }
         packed.truncate(cut % (packed.len() + 1));
-        let _ = decompress(&packed, &algo);
+        let _ = decompress(&packed, &algo, len as u64);
         let _ = decompress_prefix(&packed, &algo, 4096);
     }
 

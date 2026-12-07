@@ -796,7 +796,7 @@ pub(crate) fn do_full_merge_within(
                         base_tensor_data(&base_snap, rank, &entry.name, storage)?;
                     let compressed = load_compressed_data(entry, source_snap, rank, storage)?;
                     let mut delta_bytes =
-                        compression::decompress(&compressed, &source_snap.compression)?;
+                        compression::decompress(&compressed, &source_snap.compression, entry.raw_size)?;
                     if entry.shuffled {
                         delta_bytes = crate::shuffle::unshuffle(
                             &delta_bytes,
@@ -1486,7 +1486,7 @@ mod tests {
                 .get_range(&pack_file, entry.offset, entry.compressed_size as usize)
                 .unwrap();
             assert_eq!(hash_hex(&bytes), entry.hash_compressed.clone().unwrap());
-            assert_eq!(&compression::decompress(&bytes, &ZSTD3).unwrap(), want);
+            assert_eq!(&compression::decompress(&bytes, &ZSTD3, want.len() as u64).unwrap(), want);
         }
     }
 

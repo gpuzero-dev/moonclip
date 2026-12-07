@@ -660,7 +660,7 @@ fn load_tensor_raw(
             // error would have let the caller fall back to an older step
             // (GPU-468).
             verify_compressed(entry, &compressed)?;
-            let mut delta_data = compression::decompress(&compressed, compression)?;
+            let mut delta_data = compression::decompress(&compressed, compression, entry.raw_size)?;
             // Each buffer goes as soon as the next one exists: with a thread
             // per core loading at once, every tensor-sized buffer kept alive
             // here is that many times over in the load's peak (GPU-443).

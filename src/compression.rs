@@ -60,7 +60,7 @@ pub fn compress(data: &[u8], algo: &CompressionAlgo) -> Result<Vec<u8>> {
 /// Returns None if any frame is malformed or lacks a content size in the
 /// header (e.g. legacy streaming-compressed data) — caller must fall back
 /// to sequential streaming decode.
-fn frame_layout(data: &[u8]) -> Option<Vec<(usize, usize, usize)>> {
+fn frame_layout(data: &[u8]) -> Option<Vec<(usize, usize, u64)>> {
     let mut frames = Vec::new();
     let mut off = 0;
     while off < data.len() {
@@ -72,18 +72,25 @@ fn frame_layout(data: &[u8]) -> Option<Vec<(usize, usize, usize)>> {
         let dsize = zstd::zstd_safe::get_frame_content_size(&rest[..csize])
             .ok()
             .flatten()?;
-        frames.push((off, csize, dsize as usize));
+        frames.push((off, csize, dsize));
         off += csize;
     }
     Some(frames)
 }
 
-/// Decompress bytes produced by `compress`.
+/// Decompress bytes produced by `compress`, which hold at most `max_len`
+/// bytes: the entry's `raw_size`.
 ///
 /// Multi-frame data with known content sizes is decompressed in parallel;
 /// anything else falls back to sequential streaming decode (handles legacy
 /// single-frame data without a content size header).
-pub fn decompress(data: &[u8], algo: &CompressionAlgo) -> Result<Vec<u8>> {
+///
+/// The frames' headers say how much to allocate, and a damaged one asked for
+/// petabytes, which aborts the process instead of failing the load - where an
+/// error lets the caller fall back to an older step. A load checks the hash
+/// first, but an entry written without one and the merger's reads do not
+/// (GPU-604). So what the frames claim is held to `max_len`.
+pub fn decompress(data: &[u8], algo: &CompressionAlgo, max_len: u64) -> Result<Vec<u8>> {
     match algo {
         CompressionAlgo::None => Ok(data.to_vec()),
         CompressionAlgo::Zstd { .. } => {
@@ -91,14 +98,22 @@ pub fn decompress(data: &[u8], algo: &CompressionAlgo) -> Result<Vec<u8>> {
                 return Ok(Vec::new());
             }
             if let Some(frames) = frame_layout(data) {
-                let total: usize = frames.iter().map(|f| f.2).sum();
-                let mut out = vec![0u8; total];
+                let total = frames
+                    .iter()
+                    .try_fold(0u64, |sum, f| sum.checked_add(f.2))
+                    .filter(|&total| total <= max_len)
+                    .ok_or_else(|| {
+                        MoonclipError::Compression(format!(
+                            "the frames claim more than the {max_len} bytes the tensor has"
+                        ))
+                    })?;
+                let mut out = vec![0u8; total as usize];
 
                 // Split the output buffer into one mutable slice per frame.
                 let mut slices: Vec<&mut [u8]> = Vec::with_capacity(frames.len());
                 let mut rest: &mut [u8] = &mut out;
                 for f in &frames {
-                    let (head, tail) = rest.split_at_mut(f.2);
+                    let (head, tail) = rest.split_at_mut(f.2 as usize);
                     slices.push(head);
                     rest = tail;
                 }
@@ -125,8 +140,19 @@ pub fn decompress(data: &[u8], algo: &CompressionAlgo) -> Result<Vec<u8>> {
                 return Ok(out);
             }
 
-            zstd::decode_all(std::io::Cursor::new(data))
-                .map_err(|e| MoonclipError::Compression(e.to_string()))
+            // Held to `max_len` too: a stream that would decode to more is
+            // not the tensor's, however much more it is.
+            use std::io::Read;
+            let mut out = Vec::new();
+            zstd::stream::read::Decoder::new(std::io::Cursor::new(data))
+                .and_then(|decoder| decoder.take(max_len.saturating_add(1)).read_to_end(&mut out))
+                .map_err(|e| MoonclipError::Compression(e.to_string()))?;
+            if out.len() as u64 > max_len {
+                return Err(MoonclipError::Compression(format!(
+                    "the stream decodes to more than the {max_len} bytes the tensor has"
+                )));
+            }
+            Ok(out)
         }
     }
 }
@@ -173,7 +199,7 @@ mod tests {
         let algo = CompressionAlgo::Zstd { level: 3 };
         let compressed = compress(&data, &algo).unwrap();
         assert!(compressed.len() < data.len());
-        let decompressed = decompress(&compressed, &algo).unwrap();
+        let decompressed = decompress(&compressed, &algo, data.len() as u64).unwrap();
         assert_eq!(data, decompressed);
     }
 
@@ -183,7 +209,7 @@ mod tests {
         let algo = CompressionAlgo::None;
         let compressed = compress(&data, &algo).unwrap();
         assert_eq!(data, compressed);
-        let decompressed = decompress(&compressed, &algo).unwrap();
+        let decompressed = decompress(&compressed, &algo, data.len() as u64).unwrap();
         assert_eq!(data, decompressed);
     }
 
@@ -191,7 +217,7 @@ mod tests {
     fn empty_data() {
         let algo = CompressionAlgo::Zstd { level: 3 };
         let compressed = compress(&[], &algo).unwrap();
-        let decompressed = decompress(&compressed, &algo).unwrap();
+        let decompressed = decompress(&compressed, &algo, 0).unwrap();
         assert_eq!(decompressed, Vec::<u8>::new());
     }
 
@@ -200,7 +226,7 @@ mod tests {
         let data = vec![0u8; 50_000];
         let algo = CompressionAlgo::Zstd { level: 9 };
         let compressed = compress(&data, &algo).unwrap();
-        let decompressed = decompress(&compressed, &algo).unwrap();
+        let decompressed = decompress(&compressed, &algo, data.len() as u64).unwrap();
         assert_eq!(data, decompressed);
         assert!(compressed.len() < 100, "Repetitive data should compress to almost nothing");
     }
@@ -211,15 +237,51 @@ mod tests {
         let data: Vec<u8> = (0..10_000).map(|i| ((i * 7 + 13) % 256) as u8).collect();
         let algo = CompressionAlgo::Zstd { level: 1 };
         let compressed = compress(&data, &algo).unwrap();
-        let decompressed = decompress(&compressed, &algo).unwrap();
+        let decompressed = decompress(&compressed, &algo, data.len() as u64).unwrap();
         assert_eq!(data, decompressed);
     }
 
     #[test]
     fn decompress_garbage_errors() {
         let algo = CompressionAlgo::Zstd { level: 3 };
-        let result = decompress(b"not valid zstd data", &algo);
+        let result = decompress(b"not valid zstd data", &algo, 1 << 20);
         assert!(result.is_err());
+    }
+
+    /// `frame` with its header's content size rewritten to `size`, on eight
+    /// bytes: what a damaged header can claim.
+    fn claiming(frame: &[u8], size: u64) -> Vec<u8> {
+        let fhd = frame[4];
+        let single = fhd & 0x20 != 0;
+        let dict = [0, 1, 2, 4][(fhd & 3) as usize];
+        let fcs = [usize::from(single), 2, 4, 8][(fhd >> 6) as usize];
+        let kept = 5 + usize::from(!single) + dict;
+        let mut out = frame[..4].to_vec();
+        out.push((fhd & 0x3F) | 0xC0);
+        out.extend_from_slice(&frame[5..kept]);
+        out.extend_from_slice(&size.to_le_bytes());
+        out.extend_from_slice(&frame[kept + fcs..]);
+        out
+    }
+
+    /// A header damaged in its content size is an error, not an allocation of
+    /// what it claims: vec![0; 1 << 50] aborts the process, and two frames
+    /// claiming half of u64 each overflowed the sum. Loads verify the hash
+    /// first, but not every entry has one, and the merger reads without it.
+    #[test]
+    fn a_frame_claiming_more_than_the_tensor_is_an_error() {
+        let algo = CompressionAlgo::Zstd { level: 3 };
+        let data = vec![5u8; 100_000];
+        let frame = compress(&data, &algo).unwrap();
+        let honest = claiming(&frame, data.len() as u64);
+        assert_eq!(decompress(&honest, &algo, data.len() as u64).unwrap(), data, "the rewrite itself is sound");
+
+        assert!(decompress(&claiming(&frame, 1 << 50), &algo, data.len() as u64).is_err());
+        let half = claiming(&frame, u64::MAX / 2 + 1);
+        assert!(decompress(&[half.clone(), half].concat(), &algo, 2 * data.len() as u64).is_err());
+        // A frame that claims less than the tensor is not this check's to
+        // judge; zstd refuses it when the content does not fit.
+        assert!(decompress(&claiming(&frame, 10), &algo, data.len() as u64).is_err());
     }
 
     #[test]
@@ -232,7 +294,7 @@ mod tests {
         let compressed = compress(&data, &algo).unwrap();
 
         // Parallel path
-        let decompressed = decompress(&compressed, &algo).unwrap();
+        let decompressed = decompress(&compressed, &algo, data.len() as u64).unwrap();
         assert_eq!(data, decompressed);
 
         // Streaming fallback path must also handle concatenated frames
@@ -246,7 +308,7 @@ mod tests {
         let data = vec![7u8; 5_000_000];
         let compressed = zstd::encode_all(std::io::Cursor::new(&data[..]), 3).unwrap();
         let algo = CompressionAlgo::Zstd { level: 3 };
-        let decompressed = decompress(&compressed, &algo).unwrap();
+        let decompressed = decompress(&compressed, &algo, data.len() as u64).unwrap();
         assert_eq!(data, decompressed);
     }
 

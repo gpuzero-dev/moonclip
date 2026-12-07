@@ -129,7 +129,7 @@ pub fn decompress_stored(
     entry: &TensorEntry,
     algo: &CompressionAlgo,
 ) -> Result<Vec<u8>> {
-    let raw = decompress(compressed, algo)?;
+    let raw = decompress(compressed, algo, entry.raw_size)?;
     Ok(if entry.shuffled { unshuffle(&raw, element_size(&entry.dtype)) } else { raw })
 }
 

@@ -26,6 +26,13 @@
   `pins.json`, was folded away. Both merges now read `pins.json`, and a full
   merge whose snapshots are gone or pinned by the time it publishes stands
   down and deletes what it wrote.
+- **A damaged frame header is an error, not an abort (GPU-604).** The
+  decompression allocated what the zstd frames' headers claimed; one damaged
+  in its content size asked for petabytes and the process aborted, where an
+  error lets the caller fall back to an older step. Loads check the hash
+  first, but an entry without one and the merger's reads did not. What the
+  frames claim is now held to the tensor's stored size: `compression::decompress`
+  takes it as a third argument, the entry's `raw_size`.
 - **A tensor no checkpoint can give back is refused when saved (GPU-600).**
   A quantized tensor, or any dtype Moonclip does not store, used to be saved
   in the pickled part of the checkpoint or as bytes nothing rebuilds, and the
