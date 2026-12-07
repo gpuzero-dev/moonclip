@@ -686,6 +686,74 @@ class TestTopologyIsStated:
         assert (mgr.world_size, mgr.rank) == (8, 0)
 
 
+class TestOneCopyOfEachTensor:
+    """GPU-609: a restore held the state twice, and tied weights crossed PCIe
+    twice."""
+
+    def test_a_restored_tensor_is_a_view_on_its_loaded_bytes(self, tmp_path):
+        from moonclip import unflatten_state_dict
+
+        model = torch.nn.Linear(16, 8)
+        mgr = CheckpointManager(storage_root=str(tmp_path), async_save=False)
+        mgr.save(step=1, model=model)
+        mgr.flush()
+        _, raw = mgr._mgr.load_latest()
+
+        weight = unflatten_state_dict(raw)["model"]["weight"]
+        assert torch.equal(weight, model.weight.detach())
+        raw["model/weight"][:4] = bytes(4)
+        assert weight.flatten()[0].item() == 0.0, "the restore copied the bytes again"
+
+    def test_equal_tensors_restored_do_not_share_memory(self, tmp_path):
+        # Two LayerNorms start equal and Adam's moments of their weights stay
+        # equal: stored once, they must come back as separate tensors, or one
+        # optimizer step would write both.
+        torch.manual_seed(0)
+        model = torch.nn.Sequential(torch.nn.Linear(16, 16), torch.nn.LayerNorm(16), torch.nn.LayerNorm(16))
+        optimizer = torch.optim.AdamW(model.parameters(), lr=1e-3)
+        model(torch.randn(4, 16)).sum().backward()
+        optimizer.step()
+        mgr = CheckpointManager(storage_root=str(tmp_path), async_save=False)
+        mgr.save(step=1, model=model, optimizer=optimizer)
+        mgr.flush()
+
+        restored = torch.nn.Sequential(torch.nn.Linear(16, 16), torch.nn.LayerNorm(16), torch.nn.LayerNorm(16))
+        restored_opt = torch.optim.AdamW(restored.parameters(), lr=1e-3)
+        mgr.load_latest(model=restored, optimizer=restored_opt)
+
+        tensors = [t for s in restored_opt.state.values() for t in s.values() if torch.is_tensor(t) and t.numel() > 1]
+        assert torch.equal(tensors[2], tensors[4]), "the case needs two equal moments"
+        pointers = [t.untyped_storage().data_ptr() for t in tensors]
+        assert len(set(pointers)) == len(pointers), "restored tensors share memory"
+
+    def test_tied_device_tensors_are_staged_once(self, monkeypatch):
+        # A CUDA tensor, as far as the staging can tell, on a box without one.
+        import moonclip.pytorch as mp
+
+        class OnDevice(torch.Tensor):
+            @property
+            def is_cuda(self):
+                return True
+
+        real_empty = torch.empty
+        monkeypatch.setattr(mp.torch, "empty", lambda *a, pin_memory=False, **k: real_empty(*a, **k))
+        monkeypatch.setattr(mp.torch.cuda, "synchronize", lambda: None)
+
+        shared = torch.randn(64, 32).as_subclass(OnDevice)
+        other = torch.randn(64, 32).as_subclass(OnDevice)
+        staging = mp._PinnedStaging()
+        embed = staging.to_host("model/embed.weight", shared)
+        head = staging.to_host("model/head.weight", shared)
+        third = staging.to_host("model/other.weight", other)
+        assert head is embed and third is not embed
+        assert len(staging._buffers) == 2, "the tied weight took a second pinned buffer"
+        staging.finish()
+
+        # A new save copies again: the address may hold something else now.
+        again = staging.to_host("model/head.weight", shared)
+        assert again is not embed
+
+
 class TestUnflattenStateDict:
     """`flatten_state_dict` is public; until 0.0.9 its inverse was not.
 

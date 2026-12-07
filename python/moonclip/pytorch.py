@@ -109,10 +109,12 @@ class _PinnedStaging:
     ``pin_device_copies=False`` to a CheckpointManager to trade the speed back.
     """
 
-    __slots__ = ("_buffers", "_used", "enabled")
+    __slots__ = ("_buffers", "_issued", "_used", "enabled")
 
     def __init__(self, enabled: bool = True):
         self._buffers: Dict[str, "torch.Tensor"] = {}
+        # What this save has already copied, by where it is on the device.
+        self._issued: Dict[tuple, "torch.Tensor"] = {}
         self._used = False
         self.enabled = enabled
 
@@ -122,6 +124,14 @@ class _PinnedStaging:
             return t.detach().cpu().contiguous()
 
         source = t.detach()
+        # Tied weights are one storage under two names: copied once, and
+        # both names handed the same host tensor. Each name took its own
+        # pinned buffer and its own transfer, only for the save to find the
+        # bytes equal and store them once (GPU-609). Only within a save: a
+        # device address seen in an earlier one may hold another tensor now.
+        seen = (source.data_ptr(), source.dtype, tuple(source.shape), source.stride(), source.device)
+        if seen in self._issued:
+            return self._issued[seen]
         if not source.is_contiguous():
             source = source.contiguous()
 
@@ -138,6 +148,7 @@ class _PinnedStaging:
 
         buffer.copy_(source, non_blocking=True)
         self._used = True
+        self._issued[seen] = buffer
         return buffer
 
     def finish(self) -> None:
@@ -148,6 +159,7 @@ class _PinnedStaging:
         previously — the last checkpoint's weights, which look entirely
         plausible and are wrong.
         """
+        self._issued.clear()
         if self._used:
             torch.cuda.synchronize()
             self._used = False
@@ -288,8 +300,12 @@ def _tensor_from_raw(shape, dtype_str: str, raw) -> "torch.Tensor":
         )
     if len(raw) == 0:
         return torch.empty(shape, dtype=dtype)
+    # A view on the bytearray, not a copy of it: each name has its own (one
+    # per entry from ``load``, and the template gives every tensor its own
+    # entry), and a copy held the whole state twice until the restore ended
+    # (GPU-609). Immutable bytes are copied once here, which is the copy.
     buf = raw if isinstance(raw, bytearray) else bytearray(raw)
-    return torch.frombuffer(buf, dtype=dtype).reshape(shape).clone()
+    return torch.frombuffer(buf, dtype=dtype).reshape(shape)
 
 
 #: The globals the non-tensor part of a checkpoint may name (GPU-538). That
@@ -618,7 +634,8 @@ def unflatten_state_dict(raw: dict) -> Dict[str, Any]:
         ``{prefix: state_dict}``, one entry per prefix that was flattened —
         ``"model"``, ``"optimizer"``, and whatever else the caller named.
         Prefixes with no recoverable structure are left out rather than
-        guessed at.
+        guessed at. Its tensors are views on the bytearrays in ``raw``, not
+        copies (GPU-609): writing to one writes to the other.
 
     A ``<prefix>._metadata`` entry holds the tree with placeholders, and the
     tensors are separate entries - the form that makes per-tensor delta

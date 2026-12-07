@@ -27,6 +27,14 @@
   check: on Windows about 40 µs an open, some 25 ms a load of 600 tensors.
   `StorageBackend::open_ranged` now hands a handle the reads share, for
   local storage; other backends answer `None` and read by path as before.
+- **A restore holds the state once, and tied weights cross PCIe once
+  (GPU-609).** Each tensor restored was a copy of the bytearray `load`
+  returned, so the whole state was in memory twice until the restore ended;
+  it is now a view on it. `unflatten_state_dict`'s tensors therefore share
+  memory with the `raw` passed in. And two names on one CUDA storage, tied
+  embeddings, each took a pinned buffer and a device-to-host copy before the
+  save stored the bytes once; within a save, the second name now gets the
+  first one's host copy.
 
 ## 0.4.11 — 2026-12-07
 
