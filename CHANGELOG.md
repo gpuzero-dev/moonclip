@@ -15,6 +15,12 @@
   read the tensors back one at a time. It now writes the pack as a save does:
   64 MiB of tensors at a time, in parallel, each batch written and freed
   before the next. The pack's bytes are the same.
+- **Byte planes use the whole pool (GPU-607).** `shuffle` ran a task per
+  plane, two threads for bf16, each striding the whole tensor. It now works
+  in blocks of elements, as `unshuffle` did, and both write a plane at a time
+  over a block held in cache. On 512 MiB with 16 threads: shuffling bf16 from
+  153 to 44 ms and fp32 from 76 to 45 ms; unshuffling from 62 to 51 and from
+  59 to 46 ms. The stored bytes are the same.
 
 ## 0.4.11 — 2026-12-07
 

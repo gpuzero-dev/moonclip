@@ -38,9 +38,9 @@ use crate::error::Result;
 use crate::manifest::{CompressionAlgo, TensorEntry};
 use rayon::prelude::*;
 
-/// Elements per block when scattering planes back. Sized to keep the
-/// destination inside L2 while the reads stream through each plane.
-const UNSHUFFLE_BLOCK: usize = 8192;
+/// Elements per block, both ways. Sized to keep the bytes a task writes
+/// inside L2 while its reads stream through the tensor or each plane.
+const BLOCK: usize = 8192;
 
 /// Group `data` into `itemsize` byte planes.
 ///
@@ -60,14 +60,24 @@ pub fn shuffle(data: &[u8], itemsize: usize) -> Vec<u8> {
 
     let mut out = vec![0u8; data.len()];
     out[n..].copy_from_slice(&data[n..]);
-    out[..n]
-        .par_chunks_mut(count)
-        .enumerate()
-        .for_each(|(plane, dst)| {
-            for (i, slot) in dst.iter_mut().enumerate() {
-                *slot = data[i * itemsize + plane];
+    // A task per block of elements, writing its stretch of every plane, as
+    // `unshuffle` reads them. A task per plane was two for bf16, so two
+    // threads of the pool, each striding the whole tensor (GPU-607).
+    let mut planes: Vec<std::slice::ChunksMut<'_, u8>> =
+        out[..n].chunks_mut(count).map(|plane| plane.chunks_mut(BLOCK)).collect();
+    let blocks: Vec<Vec<&mut [u8]>> = (0..count.div_ceil(BLOCK))
+        .map(|_| planes.iter_mut().map(|plane| plane.next().expect("a block per plane")).collect())
+        .collect();
+    blocks.into_par_iter().enumerate().for_each(|(block, dst)| {
+        // A plane at a time over the block's elements, which stay in cache
+        // across the planes: each pass writes one run, without an index.
+        let src = &data[block * BLOCK * itemsize..];
+        for (plane, out) in dst.into_iter().enumerate() {
+            for (slot, element) in out.iter_mut().zip(src.chunks_exact(itemsize)) {
+                *slot = element[plane];
             }
-        });
+        }
+    });
     out
 }
 
@@ -87,13 +97,16 @@ pub fn unshuffle(data: &[u8], itemsize: usize) -> Vec<u8> {
     let mut out = vec![0u8; data.len()];
     out[n..].copy_from_slice(&data[n..]);
     out[..n]
-        .par_chunks_mut(itemsize * UNSHUFFLE_BLOCK)
+        .par_chunks_mut(itemsize * BLOCK)
         .enumerate()
         .for_each(|(block, dst)| {
-            let first = block * UNSHUFFLE_BLOCK;
-            for i in 0..dst.len() / itemsize {
-                for plane in 0..itemsize {
-                    dst[i * itemsize + plane] = data[plane * count + first + i];
+            let first = block * BLOCK;
+            // A plane at a time, as `shuffle` writes them: the block's
+            // elements stay in cache across the planes.
+            for plane in 0..itemsize {
+                let src = &data[plane * count + first..];
+                for (element, &byte) in dst.chunks_exact_mut(itemsize).zip(src) {
+                    element[plane] = byte;
                 }
             }
         });
@@ -188,8 +201,8 @@ mod tests {
         for &itemsize in &[2usize, 4, 8] {
             for len in [
                 0, 1, itemsize - 1, itemsize, itemsize + 1,
-                1000, itemsize * UNSHUFFLE_BLOCK,
-                itemsize * UNSHUFFLE_BLOCK + itemsize + 1,
+                1000, itemsize * BLOCK,
+                itemsize * BLOCK + itemsize + 1,
                 100_003,
             ] {
                 let data = noise(len, len as u64 + itemsize as u64);
@@ -200,6 +213,26 @@ mod tests {
                     data,
                     "itemsize {itemsize}, len {len}"
                 );
+            }
+        }
+    }
+
+    /// The stored layout is every element's byte 0, then every byte 1, and so
+    /// on, whatever the work is split into: a full written before the blocks
+    /// (GPU-607) reads back through `unshuffle` as it was written.
+    #[test]
+    fn the_planes_are_the_same_bytes_however_the_work_is_split() {
+        for &itemsize in &[2usize, 4, 8, 16] {
+            for len in [itemsize, BLOCK * itemsize - 1, 3 * BLOCK * itemsize + itemsize + 3, 100_003] {
+                let data = noise(len, 7 + len as u64);
+                let count = len / itemsize;
+                let mut want: Vec<u8> = (0..itemsize)
+                    .flat_map(|plane| (0..count).map(move |i| (plane, i)))
+                    .map(|(plane, i)| data[i * itemsize + plane])
+                    .collect();
+                want.extend_from_slice(&data[count * itemsize..]);
+                assert_eq!(shuffle(&data, itemsize), want, "itemsize {itemsize}, len {len}");
+                assert_eq!(unshuffle(&want, itemsize), data, "itemsize {itemsize}, len {len}");
             }
         }
     }
@@ -278,7 +311,7 @@ mod tests {
     /// said so. The transform has to round-trip at that width like any other.
     #[test]
     fn a_sixteen_byte_element_round_trips() {
-        for len in [0, 15, 16, 17, 16 * UNSHUFFLE_BLOCK, 16 * UNSHUFFLE_BLOCK + 17] {
+        for len in [0, 15, 16, 17, 16 * BLOCK, 16 * BLOCK + 17] {
             let data = noise(len, len as u64);
             let there = shuffle(&data, 16);
             assert_eq!(unshuffle(&there, 16), data, "len {len}");
