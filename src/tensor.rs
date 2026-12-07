@@ -1529,8 +1529,8 @@ mod tests {
         assert_eq!(got.len(), data.len(), "load must uncast back to fp32 width");
 
         let back: Vec<f32> = got
-            .chunks_exact(4)
-            .map(|q| f32::from_le_bytes([q[0], q[1], q[2], q[3]]))
+            .as_chunks::<4>().0.iter()
+            .map(|q| f32::from_le_bytes(*q))
             .collect();
         let amax = values.iter().fold(0f32, |m, v| m.max(v.abs()));
         let worst = values

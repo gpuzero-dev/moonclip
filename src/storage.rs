@@ -530,7 +530,7 @@ impl LocalStorage {
             let total = sink.len as usize;
             let file = sink.file;
             // Pad to page boundary for SSD longevity
-            if page_size > 0 && total % page_size != 0 {
+            if page_size > 0 && !total.is_multiple_of(page_size) {
                 let pad = page_size - total % page_size;
                 file.write_all(&vec![0u8; pad])?;
             }

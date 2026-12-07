@@ -432,7 +432,7 @@ impl RemoteSyncer {
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
             + 1;
 
-        if count % self.sync_every == 0 {
+        if count.is_multiple_of(self.sync_every) {
             self.asked();
             if let Some(ref tx) = self.sender {
                 let tx = tx.lock().unwrap();

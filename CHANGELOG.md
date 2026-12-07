@@ -23,6 +23,10 @@
   now waits for the saves in flight and reads both off the loaded snapshot.
 - `save_best` and `save_final` take `extra`, as `save` does (GPU-616).
 
+### Dependencies
+
+- rusty-s3 0.12 and jiff 1.0. Building from source now needs Rust 1.89.
+
 ## 0.4.13 — 2026-12-07
 
 ### Changed

@@ -163,7 +163,7 @@ impl Cadence {
 
     fn wants_at(&self, step: u64, upload: Option<Duration>, now: Instant) -> bool {
         let mut s = self.state.lock().unwrap();
-        let checkpoint = step % self.window == 0;
+        let checkpoint = step.is_multiple_of(self.window);
         if checkpoint {
             self.close(&mut s, step, upload, now);
         }

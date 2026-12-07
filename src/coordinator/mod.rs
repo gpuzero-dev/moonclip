@@ -1031,7 +1031,7 @@ impl Core {
         // (GPU-517): how many saves a window holds is the cadence's to change.
         if let Some(ref syncer) = self.syncer {
             match self.config.retention.window_steps {
-                Some(window) if step % window == 0 => syncer.checkpoint(),
+                Some(window) if step.is_multiple_of(window) => syncer.checkpoint(),
                 Some(_) => {}
                 None => syncer.notify_save(),
             }

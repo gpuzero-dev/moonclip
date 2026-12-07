@@ -2079,12 +2079,12 @@ fn a_per_component_cast_keeps_the_next_delta_correct() {
     let got = &loaded["ravex/optimizers/exp_avg"];
     assert_eq!(got.len(), next[1].data.len());
     for (i, (g, w)) in got
-        .chunks_exact(4)
-        .zip(next[1].data.chunks_exact(4))
+        .as_chunks::<4>().0.iter()
+        .zip(next[1].data.as_chunks::<4>().0.iter())
         .enumerate()
     {
-        let g = f32::from_le_bytes(g.try_into().unwrap());
-        let w = f32::from_le_bytes(w.try_into().unwrap());
+        let g = f32::from_le_bytes(*g);
+        let w = f32::from_le_bytes(*w);
         let tol = w.abs() * 0.01 + 1e-6;
         assert!(
             (g - w).abs() <= tol,
@@ -2134,9 +2134,9 @@ fn a_uniform_cast_still_round_trips_across_a_delta() {
     for t in &next {
         let got = &loaded[&t.name];
         assert_eq!(got.len(), t.data.len(), "{}", t.name);
-        for (g, w) in got.chunks_exact(4).zip(t.data.chunks_exact(4)) {
-            let g = f32::from_le_bytes(g.try_into().unwrap());
-            let w = f32::from_le_bytes(w.try_into().unwrap());
+        for (g, w) in got.as_chunks::<4>().0.iter().zip(t.data.as_chunks::<4>().0.iter()) {
+            let g = f32::from_le_bytes(*g);
+            let w = f32::from_le_bytes(*w);
             assert!((g - w).abs() <= w.abs() * 0.01 + 1e-6, "{}", t.name);
         }
     }
@@ -2179,7 +2179,7 @@ fn non_float_state_is_untouched_by_any_save_dtype() {
 /// that uses them.
 fn bf16_noise(n: usize, seed: u64) -> Vec<u8> {
     fp32_noise(n, seed)
-        .chunks_exact(4)
+        .as_chunks::<4>().0.iter()
         .flat_map(|c| [c[2], c[3]])
         .collect()
 }

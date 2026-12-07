@@ -358,7 +358,7 @@ fn convert<const IN: usize, const OUT: usize>(
     what: &str,
     element: impl Fn([u8; IN]) -> [u8; OUT] + Sync,
 ) -> Result<Vec<u8>> {
-    if data.len() % IN != 0 {
+    if !data.len().is_multiple_of(IN) {
         return Err(MoonclipError::Config(format!(
             "{what} data length {} is not a multiple of {IN}",
             data.len()
@@ -370,8 +370,8 @@ fn convert<const IN: usize, const OUT: usize>(
     out.par_chunks_mut(CHUNK * OUT)
         .zip(data.par_chunks(CHUNK * IN))
         .for_each(|(dst, src)| {
-            for (d, s) in dst.chunks_exact_mut(OUT).zip(src.chunks_exact(IN)) {
-                d.copy_from_slice(&element(s.try_into().expect("chunks_exact")));
+            for (d, s) in dst.as_chunks_mut::<OUT>().0.iter_mut().zip(src.as_chunks::<IN>().0) {
+                *d = element(*s);
             }
         });
     Ok(out)
@@ -590,8 +590,8 @@ fn finite_amax(fp32: &[u8]) -> f32 {
     fp32.par_chunks(16384 * 4)
         .map(|chunk| {
             let mut local = 0f32;
-            for q in chunk.chunks_exact(4) {
-                let v = f32::from_le_bytes([q[0], q[1], q[2], q[3]]);
+            for q in chunk.as_chunks::<4>().0 {
+                let v = f32::from_le_bytes(*q);
                 if v.is_finite() {
                     let a = v.abs();
                     if a > local {
@@ -629,7 +629,7 @@ pub fn fp8_scale(fp32: &[u8], fmt: &Fp8Format) -> f32 {
 
 /// Quantize fp32 bytes to float8 against a scale from [`fp8_scale`].
 pub fn fp32_to_fp8(data: &[u8], fmt: &Fp8Format, scale: f32) -> Result<Vec<u8>> {
-    if data.len() % 4 != 0 {
+    if !data.len().is_multiple_of(4) {
         return Err(MoonclipError::Config(format!(
             "fp32 data length {} is not a multiple of 4",
             data.len()
@@ -651,8 +651,8 @@ pub fn fp32_to_fp8(data: &[u8], fmt: &Fp8Format, scale: f32) -> Result<Vec<u8>> 
         .into_par_iter()
         .zip(dst_chunks)
         .for_each(|(src, dst)| {
-            for (slot, q) in dst.iter_mut().zip(src.chunks_exact(4)) {
-                let v = f32::from_le_bytes([q[0], q[1], q[2], q[3]]);
+            for (slot, q) in dst.iter_mut().zip(src.as_chunks::<4>().0) {
+                let v = f32::from_le_bytes(*q);
                 *slot = fp32_bits_to_fp8_bits((v * inv).to_bits(), fmt);
             }
         });
@@ -1224,8 +1224,8 @@ mod tests {
 
     fn floats_of(bytes: &[u8]) -> Vec<f32> {
         bytes
-            .chunks_exact(4)
-            .map(|q| f32::from_le_bytes([q[0], q[1], q[2], q[3]]))
+            .as_chunks::<4>().0.iter()
+            .map(|q| f32::from_le_bytes(*q))
             .collect()
     }
 

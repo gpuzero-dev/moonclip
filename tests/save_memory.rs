@@ -95,7 +95,7 @@ fn state() -> Vec<TensorData> {
     (0..TENSORS)
         .map(|i| {
             let mut data = vec![0u8; TENSOR_BYTES];
-            for chunk in data.chunks_exact_mut(4) {
+            for chunk in data.as_chunks_mut::<4>().0 {
                 s ^= s << 13;
                 s ^= s >> 7;
                 s ^= s << 17;
@@ -113,9 +113,9 @@ fn state() -> Vec<TensorData> {
 
 fn nudge(state: &mut [TensorData]) {
     for t in state {
-        for chunk in t.data.chunks_exact_mut(4).step_by(3) {
-            let v = f32::from_le_bytes(chunk.try_into().unwrap()) + 1e-3;
-            chunk.copy_from_slice(&v.to_le_bytes());
+        for chunk in t.data.as_chunks_mut::<4>().0.iter_mut().step_by(3) {
+            let v = f32::from_le_bytes(*chunk) + 1e-3;
+            *chunk = v.to_le_bytes();
         }
     }
 }
