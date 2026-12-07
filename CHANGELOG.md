@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- **A checkpoint holding float8, complex32, uint32 or uint64 tensors loads
+  again (GPU-600).** `CheckpointManager` handed the extension only the dtypes
+  of its own list, which lacked these although the extension stores them, so
+  they went into the pickled part of the checkpoint: the save went through and
+  the load refused it as unsafe. A float8 run (torchao, FSDP2) wrote
+  checkpoints it could not read back. One list now makes both tables, and a
+  test asks the extension which dtypes it stores.
+
 ## 0.4.10 — 2026-12-07
 
 ### Added

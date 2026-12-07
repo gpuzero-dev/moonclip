@@ -177,44 +177,34 @@ def _default_staging() -> "_PinnedStaging":
     return _DEFAULT_STAGING
 
 
+# The dtypes a tensor is stored as directly - its buffer handed to Rust from
+# data_ptr - and rebuilt from on load. One list for both tables: they used to
+# be kept apart, and every dtype the Rust side knew (`get_element_size` in
+# python.rs) but this side did not - float8, complex32, uint32, uint64 - fell
+# into the pickled part of the checkpoint as a whole tensor. The save went
+# through; the load refused it, because a pickled tensor is code the safe
+# unpickler does not run (GPU-538), so a float8 run wrote checkpoints it
+# could not read back.
+#
+# Every name is looked up in the installed torch, which adds dtypes over its
+# versions (uint16 in 2.3, float8_e8m0fnu in 2.7).
+#
+# complex64 and complex128 were rebuilt before they were stored directly:
+# the byte path reads a tensor's own buffer and saved them without noticing,
+# and until 0.0.6 nothing here could rebuild them - rare in weights, ordinary
+# in an FFT-based model's buffers.
+_DTYPE_NAMES = (
+    "float32", "float64", "float16", "bfloat16",
+    "int8", "int16", "int32", "int64",
+    "uint8", "uint16", "uint32", "uint64",
+    "bool",
+    "complex32", "complex64", "complex128",
+    "float8_e4m3fn", "float8_e5m2", "float8_e4m3fnuz", "float8_e5m2fnuz",
+    "float8_e8m0fnu", "float8_e4m3b11fnuz",
+)
+_DTYPE_MAP = {name: getattr(torch, name) for name in _DTYPE_NAMES if hasattr(torch, name)}
 # Dtypes the Rust extension can ingest directly from a tensor's data_ptr.
-_DIRECT_DTYPES = {
-    torch.float32,
-    torch.float64,
-    torch.float16,
-    torch.bfloat16,
-    torch.int8,
-    torch.uint8,
-    torch.int16,
-    torch.int32,
-    torch.int64,
-    torch.bool,
-}
-if hasattr(torch, "uint16"):
-    _DIRECT_DTYPES.add(torch.uint16)
-
-
-_DTYPE_MAP = {
-    "float32": torch.float32,
-    "float16": torch.float16,
-    "bfloat16": torch.bfloat16,
-    "float64": torch.float64,
-    "int32": torch.int32,
-    "int64": torch.int64,
-    "int16": torch.int16,
-    "int8": torch.int8,
-    "uint8": torch.uint8,
-    "bool": torch.bool,
-    # The byte path reads a tensor's own buffer, so it saves these without
-    # noticing they are complex — and until 0.0.6 nothing here could rebuild
-    # them, which turned a saved complex tensor into a load-time failure (or,
-    # worse, into float32 through the old fallback). Rare in weights, ordinary
-    # in an FFT-based model's buffers.
-    "complex64": torch.complex64,
-    "complex128": torch.complex128,
-}
-if hasattr(torch, "uint16"):
-    _DTYPE_MAP["uint16"] = torch.uint16
+_DIRECT_DTYPES = set(_DTYPE_MAP.values())
 
 
 #: A snapshot id is a UUID in its canonical form, always this many characters.

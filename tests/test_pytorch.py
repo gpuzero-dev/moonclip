@@ -252,14 +252,21 @@ class TestFlattenAsTensors:
 
     def test_exotic_dtypes_stay_on_the_byte_path(self):
         """The extension cannot address every dtype; those must not be handed
-        to it as tensors."""
+        to it as tensors. A quantized tensor is one: its scale is not in the
+        buffer. complex64 used to be, and is direct since the extension takes
+        it."""
         from moonclip import flatten_state_dict
 
-        state = {"weight": torch.randn(4, 4), "spectrum": torch.randn(4, dtype=torch.complex64)}
+        state = {
+            "weight": torch.randn(4, 4),
+            "spectrum": torch.randn(4, dtype=torch.complex64),
+            "q": torch.quantize_per_tensor(torch.randn(4), 0.1, 0, torch.qint8),
+        }
         flat, _ = flatten_state_dict(state, "model", as_tensors=True)
 
         assert torch.is_tensor(flat["model/weight"])
-        assert isinstance(flat["model/spectrum"], tuple)
+        assert torch.is_tensor(flat["model/spectrum"])
+        assert not torch.is_tensor(flat["model/q"])
 
 
 class TestRawTensorGuards:
@@ -454,6 +461,72 @@ class TestFloat8:
             raw = torch.zeros(64, dtype=torch.uint8).view(dtype)
             snap_id = mgr.save_tensors(step=0, tensors={name: raw})
             assert len(mgr.load(snap_id)[name]) == 64, name
+
+
+def _torch_dtypes():
+    return sorted(
+        (name, value) for name, value in vars(torch).items()
+        if isinstance(value, torch.dtype) and not name.startswith("_")
+    )
+
+
+class TestEveryStoredDtypeLoads:
+    """`CheckpointManager` hands a tensor to Rust only if its dtype is in
+    `_DIRECT_DTYPES`; any other tensor stays in the pickled structure, which
+    the safe unpickler refuses to rebuild (GPU-538). Float8, complex32,
+    uint32 and uint64 were stored that way: the save went through and the
+    load raised `UnsafeCheckpoint`."""
+
+    def test_every_dtype_the_extension_stores_is_stored_directly(self, tmp_path):
+        from moonclip import MoonclipManager
+        from moonclip.pytorch import _DIRECT_DTYPES
+
+        mgr = MoonclipManager(storage_root=str(tmp_path), async_save=False)
+        for name, dtype in _torch_dtypes():
+            try:
+                tensor = torch.zeros(16, dtype=torch.uint8).view(dtype)
+            except RuntimeError:
+                continue  # an itemsize 16 bytes cannot hold, or no storage at all
+            try:
+                mgr.save_tensors(step=0, tensors={"t": tensor})
+            except ValueError:
+                continue  # refused by the extension: quantized dtypes, on purpose
+            assert dtype in _DIRECT_DTYPES, (
+                f"torch.{name} is stored by the extension but not handed to it "
+                "by CheckpointManager, so its checkpoints would not load"
+            )
+
+    @pytest.mark.parametrize(
+        "name", [n for n, _ in _torch_dtypes()
+                 if n.startswith(("float8_", "complex", "uint"))],
+    )
+    def test_a_model_holding_it_saves_and_loads_bit_for_bit(self, tmp_path, name):
+        from moonclip import MoonclipManager
+
+        dtype = getattr(torch, name)
+        # Asked of the extension, not of `_DIRECT_DTYPES`: the table under test
+        # would skip exactly the dtypes it is missing.
+        try:
+            MoonclipManager(storage_root=str(tmp_path / "probe"), async_save=False).save_tensors(
+                step=0, tensors={"t": torch.zeros(16, dtype=torch.uint8).view(dtype)})
+        except (RuntimeError, ValueError):
+            pytest.skip(f"torch.{name} is not stored by Moonclip")
+
+        def holding(fill):
+            module = torch.nn.Module()
+            bits = torch.arange(256, dtype=torch.int32).to(torch.uint8).repeat(16)
+            bits[: 32] = fill
+            module.register_buffer("x", bits.view(dtype).clone())
+            return module
+
+        mgr = CheckpointManager(storage_root=str(tmp_path / "store"), async_save=False)
+        saved = [holding(fill) for fill in (0, 1)]
+        ids = [mgr.save(step=step, model=model) for step, model in enumerate(saved)]
+        for snap_id, model in zip(ids, saved):
+            target = holding(7)
+            mgr.load(snap_id, model=target)
+            assert target.x.dtype == dtype
+            assert torch.equal(target.x.view(torch.uint8), model.x.view(torch.uint8))
 
     def test_fp8_save_dtype_quantizes_and_hands_back_the_original_dtype(self, tmp_path):
         """Training gets fp32 buffers back whatever the checkpoint holds, or
