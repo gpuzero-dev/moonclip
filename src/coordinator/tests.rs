@@ -818,6 +818,31 @@ fn a_merge_of_floats_writes_shuffled_fulls_that_read_back_exactly() {
     assert_eq!(reopened.load(merged).unwrap()["w"], floats(1)[0].data);
 }
 
+/// A save asked for as a full is one, where the store would have written a
+/// delta, and it reads back as the state handed to it (GPU-597).
+#[test]
+fn a_save_asked_for_as_a_full_is_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let storage: Arc<dyn StorageBackend> = Arc::new(LocalStorage::new(dir.path()).unwrap());
+    let coord = keeping_everything(storage, 10_000);
+    coord.save(0, evolving_state(0), HashMap::new()).unwrap();
+    coord.save(1, evolving_state(1), HashMap::new()).unwrap();
+    let last = coord.save_as(2, evolving_state(2), HashMap::new(), true).unwrap();
+    coord.flush().unwrap();
+
+    let snaps = coord.list_snapshots();
+    assert!(snaps[1].is_delta, "the store writes deltas between its fulls");
+    let newest = snaps.last().unwrap();
+    assert_eq!(newest.id, last);
+    assert!(!newest.is_delta, "a save asked for as a full came out as a delta");
+    assert_eq!(coord.load(last).unwrap()["w"], evolving_state(2)[0].data);
+
+    // The next ordinary save goes back to the cadence, against the new full.
+    coord.save(3, evolving_state(3), HashMap::new()).unwrap();
+    coord.flush().unwrap();
+    assert!(coord.list_snapshots().last().unwrap().is_delta);
+}
+
 /// A delta reconstructs nothing without its base.
 #[test]
 fn a_delta_whose_base_is_gone_is_not_recovered() {

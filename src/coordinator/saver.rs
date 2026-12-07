@@ -19,6 +19,10 @@ pub(super) struct SaveJob {
     pub(super) step: u64,
     pub(super) tensors: Vec<TensorData>,
     pub(super) metadata: HashMap<String, String>,
+    /// Written as a full whatever the cadence says (GPU-597). With the job,
+    /// not on the coordinator: a flag there would be read by whichever save
+    /// ran next, not necessarily the one that asked.
+    pub(super) full: bool,
 }
 
 struct SaverShared {
@@ -66,7 +70,7 @@ impl AsyncSaver {
                     // a panic into the same thing a storage failure already is
                     // — an error the next save, flush or load reports.
                     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        core.save_sync(job.snap_id, job.step, job.tensors, job.metadata)
+                        core.save_sync(job.snap_id, job.step, job.tensors, job.metadata, job.full)
                     }));
 
                     let mut state = shared2.0.lock().unwrap();

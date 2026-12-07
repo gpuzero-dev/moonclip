@@ -417,6 +417,21 @@ impl Coordinator {
         tensors: Vec<TensorData>,
         metadata: HashMap<String, String>,
     ) -> Result<Uuid> {
+        self.save_as(step, tensors, metadata, false)
+    }
+
+    /// [`save`](Self::save), written as a full whatever the cadence and the
+    /// retention say when `full` is set (GPU-597). For a run's last save: it
+    /// is the one a resume or a fork starts from, and as a delta it would
+    /// need its base downloaded too. The state is in memory either way, and a
+    /// full writes faster than a delta, which has its base to read and XOR.
+    pub fn save_as(
+        &self,
+        step: u64,
+        tensors: Vec<TensorData>,
+        metadata: HashMap<String, String>,
+        full: bool,
+    ) -> Result<Uuid> {
         if self.core.config.world_size != 1 {
             return Err(MoonclipError::Config(
                 "Multi-rank save requires explicit create_snapshot/save_rank/finalize flow. \
@@ -432,9 +447,10 @@ impl Coordinator {
                 step,
                 tensors,
                 metadata,
+                full,
             })?;
         } else {
-            self.core.save_sync(snap_id, step, tensors, metadata)?;
+            self.core.save_sync(snap_id, step, tensors, metadata, full)?;
         }
         Ok(snap_id)
     }
@@ -798,8 +814,9 @@ impl Core {
         step: u64,
         tensors: Vec<TensorData>,
         metadata: HashMap<String, String>,
+        full: bool,
     ) -> Result<()> {
-        crate::pool::install(move || self.save_sync_in_pool(snap_id, step, tensors, metadata))
+        crate::pool::install(move || self.save_sync_in_pool(snap_id, step, tensors, metadata, full))
     }
 
     fn save_sync_in_pool(
@@ -808,6 +825,7 @@ impl Core {
         step: u64,
         tensors: Vec<TensorData>,
         metadata: HashMap<String, String>,
+        full: bool,
     ) -> Result<()> {
         // Before anything reads the manifest: if a previous panic poisoned the
         // lock, this save would otherwise diff against a half-updated copy and
@@ -836,7 +854,8 @@ impl Core {
         // Before the base is chosen: a base from the history this save leaves
         // behind would be dropped with it.
         let abandoned = self.drop_abandoned(&mut manifest, step)?;
-        let force_full = manifest.should_force_full(step)
+        let force_full = full
+            || manifest.should_force_full(step)
             || self.cadence.as_ref().is_some_and(|c| c.wants_full());
         let base_snap = if force_full {
             None
@@ -889,6 +908,16 @@ impl Core {
                 }
                 None => cadence.full_written(rank_entry.total_compressed),
             }
+        }
+        if full {
+            // Said once, at the save the caller marked as its last: the stop
+            // that follows waits on this full's upload, and the log should
+            // say what it is waiting for (GPU-597).
+            eprintln!(
+                "[Moonclip] Step {step} written as a full ({}), so a resume or a fork from it \
+                 needs no other snapshot.",
+                crate::cadence::human(rank_entry.total_compressed)
+            );
         }
 
         let snapshot = Snapshot {

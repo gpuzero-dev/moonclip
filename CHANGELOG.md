@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- **`save_tensors(..., full=True)` writes the step as a full (GPU-597).**
+  Ravex asks it for the last save of a run, so a resume or a fork from where
+  a run ended reads one snapshot and never depends on an earlier full
+  surviving retention. Every other save keeps the cadence's choice.
+
 ## 0.4.9 — 2026-12-07
 
 ### Changed

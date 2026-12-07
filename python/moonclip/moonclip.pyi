@@ -166,6 +166,7 @@ class MoonclipManager:
         step: int,
         tensors: Dict[str, Tuple[List[int], str, bytes]],
         metadata: Optional[Dict[str, str]] = None,
+        full: bool = False,
     ) -> str:
         """
         Save a checkpoint (single-rank mode).
@@ -197,6 +198,9 @@ class MoonclipManager:
             tensors: Dict mapping tensor_name -> (shape, dtype, bytes), or
                 tensor_name -> torch.Tensor (CPU, contiguous).
             metadata: Optional dict of string metadata.
+            full: Write this step as a full snapshot whatever the cadence and
+                the retention say. For a run's last save, the one a resume or
+                a fork starts from: as a delta it would need its base too.
 
         Returns:
             Snapshot UUID string.

@@ -482,13 +482,14 @@ impl MoonclipManager {
     /// call — the calling thread is blocked inside it, so only another Python
     /// thread can do that. See the stub in `moonclip.pyi` for the contract as
     /// users see it.
-    #[pyo3(signature = (step, tensors, metadata = None))]
+    #[pyo3(signature = (step, tensors, metadata = None, full = false))]
     fn save_tensors(
         &self,
         py: Python<'_>,
         step: u64,
         tensors: Bound<'_, PyDict>,
         metadata: Option<Bound<'_, PyDict>>,
+        full: bool,
     ) -> PyResult<String> {
         // The previous save drains before this copy is taken, not after:
         // otherwise two shadow copies of the state are alive at once
@@ -511,7 +512,7 @@ impl MoonclipManager {
             // `process_tensors_parallel` whose completion would release it.
             // The save then waits for work only the waiter could finish, and
             // the training loop stops for good. See `AsyncSaver::submit`.
-            self.inner.save(step, tensor_data, meta)
+            self.inner.save_as(step, tensor_data, meta, full)
         })?;
         Ok(id.to_string())
     }
