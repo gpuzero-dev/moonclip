@@ -769,6 +769,55 @@ fn a_merged_snapshot_is_recovered_like_any_other() {
     assert_eq!(loaded.get("w").unwrap()[0], 1u8);
 }
 
+/// A merge rewrites float tensors as fulls in the form a save writes them,
+/// shuffled (GPU-596), and they read back bit for bit.
+#[test]
+fn a_merge_of_floats_writes_shuffled_fulls_that_read_back_exactly() {
+    let dir = tempfile::tempdir().unwrap();
+    let storage: Arc<dyn StorageBackend> = Arc::new(LocalStorage::new(dir.path()).unwrap());
+    let floats = |step: u32| -> Vec<TensorData> {
+        let data: Vec<u8> = (0..4096u32)
+            .flat_map(|i| (0.01 * i as f32 + 1e-4 * step as f32).to_le_bytes())
+            .collect();
+        vec![TensorData { name: "w".into(), shape: vec![4096], dtype: "float32".into(), data }]
+    };
+    let coord = Coordinator::new(
+        Arc::clone(&storage),
+        CoordinatorConfig {
+            compression: CompressionAlgo::Zstd { level: 1 },
+            retention: RetentionPolicy { full_snapshot_every_steps: 1000, ..Default::default() },
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    coord.save(0, floats(0), HashMap::new()).unwrap();
+    coord.save(1, floats(1), HashMap::new()).unwrap();
+    coord.flush().unwrap();
+    assert!(coord.list_snapshots()[1].is_delta, "second save should be a delta");
+    drop(coord);
+
+    let manifest = Arc::new(Mutex::new(read_manifest(storage.as_ref())));
+    crate::merger::do_full_merge(
+        &storage,
+        &manifest,
+        &CompressionAlgo::Zstd { level: 1 },
+        &Arc::new(InFlight::default()),
+        &Arc::new(crate::remote_sync::PendingDeletes::default()),
+    )
+    .unwrap();
+    let merged = {
+        let m = manifest.lock().unwrap();
+        assert_eq!(m.snapshots.len(), 1, "base and delta collapse into one");
+        let entry = &m.snapshots[0].ranks[&0].tensors[0];
+        assert_eq!(entry.storage, TensorStorage::Full);
+        assert!(entry.shuffled, "a merged fp32 full is shuffled like a saved one");
+        m.snapshots[0].id
+    };
+
+    let reopened = Coordinator::new(Arc::clone(&storage), CoordinatorConfig::default()).unwrap();
+    assert_eq!(reopened.load(merged).unwrap()["w"], floats(1)[0].data);
+}
+
 /// A delta reconstructs nothing without its base.
 #[test]
 fn a_delta_whose_base_is_gone_is_not_recovered() {

@@ -1,5 +1,20 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- **Full tensors are byte-shuffled before compression, as deltas already
+  were (GPU-596).** On the state of deepseek-1b (11.3 GB of float32 weights
+  and AdamW moments) a full takes 9.10 GB instead of 10.13 GB at zstd 3, and
+  comes back bit for bit. A checkpoint goes to a bucket at about 10 MB/s on
+  the nodes we rent, where that GB is 100 s of upload at every full and as
+  many of download at every fork or resume. Fulls written before read as
+  they always did: their entries say they are not shuffled.
+- **Stores are format 5.** A Moonclip of format 4 (0.4.8 and before) would
+  read a shuffled full as it is stored, so it refuses a store of format 5
+  instead; Ravex and the nodes have to move to this version together.
+
 ## 0.4.8 — 2026-12-07
 
 ### Added

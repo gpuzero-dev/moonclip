@@ -95,7 +95,11 @@ impl BaseCache {
     /// tensor, reading only a small window of compressed data.
     /// Returns None when no usable sample could be produced.
     fn sample_prefix(&self, entry: &TensorEntry, max_raw: usize) -> Option<Vec<u8>> {
-        if entry.storage != TensorStorage::Full {
+        // The start of a shuffled full is the start of its first byte plane,
+        // not its first elements: no prefix of it is a sample. The verdict
+        // then comes from the whole base, which the delta needs anyway when
+        // it pays (GPU-596).
+        if entry.storage != TensorStorage::Full || entry.shuffled {
             return None;
         }
         let window = (entry.compressed_size as usize).min(SAMPLE_WINDOW);
@@ -131,8 +135,9 @@ impl BaseCache {
             return Ok(Some(Cow::Borrowed(bytes.as_slice())));
         }
         match self.read_compressed(entry)? {
-            Some(compressed) => Ok(Some(Cow::Owned(compression::decompress(
+            Some(compressed) => Ok(Some(Cow::Owned(shuffle::decompress_stored(
                 &compressed,
+                entry,
                 &self.compression,
             )?))),
             None => Ok(None),
@@ -406,8 +411,8 @@ fn make_full_entry(
     raw_hash: &str,
     compression: &CompressionAlgo,
 ) -> Result<ProcessedTensor> {
-    let compressed = profile::time(profile::Phase::CompressFull, || {
-        compression::compress(working_data, compression)
+    let (compressed, shuffled) = profile::time(profile::Phase::CompressFull, || {
+        shuffle::compress_full(working_data, working_dtype, compression)
     })?;
     let compressed_hash = hash_hex(&compressed);
 
@@ -426,7 +431,7 @@ fn make_full_entry(
             raw_size: working_data.len() as u64,
             hash_raw: raw_hash.to_string(),
             hash_compressed: Some(compressed_hash),
-            shuffled: false,
+            shuffled,
         },
         write_data: Some(compressed),
     })
@@ -645,7 +650,7 @@ fn load_tensor_raw(
         TensorStorage::Full => {
             let compressed = extract_compressed(entry, storage, pack)?;
             verify_compressed(entry, &compressed)?;
-            compression::decompress(&compressed, compression)
+            shuffle::decompress_stored(&compressed, entry, compression)
         }
         TensorStorage::DeltaXor => {
             let compressed = extract_compressed(entry, storage, pack)?;
@@ -1184,10 +1189,80 @@ mod tests {
         let data = noise(40_000, 0x11);
         let entry = store_base(&storage, "w", &data, "float32", &compression);
 
+        assert!(entry.shuffled, "an fp32 full goes through the byte shuffle (GPU-596)");
+
         let resolve = base_resolver(vec![], compression.clone());
         let got =
             load_tensor(&entry, None, storage.as_ref(), &compression, PackSource::PerFile, &resolve).unwrap();
         assert_eq!(got, data);
+    }
+
+    /// One-byte elements have no planes: their fulls are stored as they are,
+    /// and say so.
+    #[test]
+    fn a_full_of_bytes_is_not_shuffled() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage: Arc<dyn StorageBackend> = Arc::new(LocalStorage::new(dir.path()).unwrap());
+        let compression = CompressionAlgo::Zstd { level: 1 };
+        let entry = store_base(&storage, "w", &noise(40_000, 0x12), "uint8", &compression);
+        assert!(!entry.shuffled);
+    }
+
+    /// A full written before GPU-596 holds its bytes in element order and an
+    /// entry that says `shuffled: false`: it has to read back as it always
+    /// did, since stores written by 0.4.8 and before are full of them.
+    #[test]
+    fn a_full_written_before_the_shuffle_still_reads() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage: Arc<dyn StorageBackend> = Arc::new(LocalStorage::new(dir.path()).unwrap());
+        let compression = CompressionAlgo::Zstd { level: 1 };
+
+        let data = noise(40_000, 0x13);
+        // As make_full_entry wrote it until GPU-596.
+        let compressed = compression::compress(&data, &compression).unwrap();
+        storage.put("old/w.bin", &compressed).unwrap();
+        let entry = TensorEntry {
+            name: "w".into(),
+            shape: vec![10_000],
+            dtype: "float32".into(),
+            original_dtype: None,
+            quant_scale: None,
+            storage: TensorStorage::Full,
+            alias_of: None,
+            filename: Some("old/w.bin".into()),
+            offset: 0,
+            compressed_size: compressed.len() as u64,
+            raw_size: data.len() as u64,
+            hash_raw: hash_hex(&data),
+            hash_compressed: Some(hash_hex(&compressed)),
+            shuffled: false,
+        };
+
+        let resolve = base_resolver(vec![], compression.clone());
+        let got =
+            load_tensor(&entry, None, storage.as_ref(), &compression, PackSource::PerFile, &resolve).unwrap();
+        assert_eq!(got, data);
+
+        // And it stays a base a new delta can be taken against.
+        let mut next = data.clone();
+        next[400] ^= 0x01;
+        let cache = make_base_cache(Arc::clone(&storage), vec![entry.clone()], &compression);
+        let processed =
+            process_tensor(&td("w", next.clone(), "float32"), Some(&cache), &compression, 0.95, &DTypePolicy::none())
+                .unwrap();
+        assert_eq!(processed.entry.storage, TensorStorage::DeltaXor);
+        let delta = persist(storage.as_ref(), processed.entry, processed.write_data, "delta/w.bin");
+        let resolve = base_resolver(vec![entry], compression.clone());
+        let got = load_tensor(
+            &delta,
+            Some(uuid::Uuid::new_v4()),
+            storage.as_ref(),
+            &compression,
+            PackSource::PerFile,
+            &resolve,
+        )
+        .unwrap();
+        assert_eq!(got, next);
     }
 
     /// The guarantee the byte-shuffle format change rests on. If the filter

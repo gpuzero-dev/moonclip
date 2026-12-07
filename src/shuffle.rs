@@ -22,10 +22,20 @@
 //! | shuffled | 445 ms + 97 ms to shuffle | 45.0% of raw |
 //!
 //! **2.45x faster and 18.8% smaller** — not a trade, a win on both axes,
-//! which is why this is on by default for deltas. On full tensors the same
-//! filter is a mild trade (~10% slower for ~8% smaller), so it is not applied
-//! there.
+//! which is why this is on by default for deltas.
+//!
+//! Full tensors are shuffled too since GPU-596. On them it is a trade, and an
+//! earlier measure (~10% slower for ~8% smaller) left them out. Measured
+//! again on the whole state of deepseek-1b (weights and AdamW moments, 11.3 GB
+//! of float32, 16 threads, zstd 3): 10.13 GB in 4.3 s as-is, 9.13 GB in 5.5 s
+//! shuffled, 9.9% smaller. A checkpoint goes to a bucket at about 10 MB/s on
+//! the nodes we rent (GPU-578), where that GB is 100 s of upload, and as many
+//! of download at every fork or resume; the second of compression is not in
+//! the same league.
 
+use crate::compression::{compress, decompress};
+use crate::error::Result;
+use crate::manifest::{CompressionAlgo, TensorEntry};
 use rayon::prelude::*;
 
 /// Elements per block when scattering planes back. Sized to keep the
@@ -88,6 +98,39 @@ pub fn unshuffle(data: &[u8], itemsize: usize) -> Vec<u8> {
             }
         });
     out
+}
+
+/// Compress a full tensor's bytes in the form they are stored in: grouped
+/// into byte planes when its elements have more than one byte (GPU-596).
+/// Returns the compressed bytes and whether they were shuffled, which the
+/// entry has to record for the read to undo it.
+///
+/// The planes cost one more tensor-sized buffer while they are compressed,
+/// as a delta's already do.
+pub fn compress_full(
+    data: &[u8],
+    dtype: &str,
+    algo: &CompressionAlgo,
+) -> Result<(Vec<u8>, bool)> {
+    let itemsize = element_size(dtype);
+    if itemsize <= 1 {
+        return Ok((compress(data, algo)?, false));
+    }
+    let planes = crate::profile::time(crate::profile::Phase::Shuffle, || shuffle(data, itemsize));
+    Ok((compress(&planes, algo)?, true))
+}
+
+/// A stored tensor's bytes, decompressed and put back in element order when
+/// its entry says they were shuffled. Every read of a full goes through
+/// here: an entry written before GPU-596 says `shuffled: false` and reads as
+/// it always did.
+pub fn decompress_stored(
+    compressed: &[u8],
+    entry: &TensorEntry,
+    algo: &CompressionAlgo,
+) -> Result<Vec<u8>> {
+    let raw = decompress(compressed, algo)?;
+    Ok(if entry.shuffled { unshuffle(&raw, element_size(&entry.dtype)) } else { raw })
 }
 
 /// Byte width of one element of `dtype`.

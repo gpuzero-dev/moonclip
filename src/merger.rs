@@ -818,7 +818,10 @@ pub(crate) fn do_full_merge_within(
                     actual: raw_hash,
                 });
             }
-            let compressed = compression::compress(&current_data, compression)?;
+            // In the form a save writes a full in, so a merged full is as
+            // small as a saved one (GPU-596).
+            let (compressed, shuffled) =
+                crate::shuffle::compress_full(&current_data, &entry.dtype, compression)?;
             let compressed_hash = hash_hex(&compressed);
             total_compressed += compressed.len() as u64;
             total_raw += current_data.len() as u64;
@@ -835,7 +838,7 @@ pub(crate) fn do_full_merge_within(
                 raw_size: current_data.len() as u64,
                 hash_raw: raw_hash,
                 hash_compressed: Some(compressed_hash),
-                shuffled: false,
+                shuffled,
                 original_dtype: entry.original_dtype.clone(),
                 // A merge resolves delta chains but never undoes a cast: what
                 // it rewrites are the stored bytes, so the scale that
@@ -1082,7 +1085,7 @@ fn load_tensor_data(
     match entry.storage {
         TensorStorage::Full => {
             let compressed = load_compressed_data(entry, snap, rank, storage)?;
-            compression::decompress(&compressed, &snap.compression)
+            crate::shuffle::decompress_stored(&compressed, entry, &snap.compression)
         }
         _ => Err(MoonclipError::Delta(format!(
             "Merger can only process Full tensors, got {:?} for '{}'",

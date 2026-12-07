@@ -101,15 +101,20 @@ pub fn pays_off(
     // Judge the delta in the form it will actually be stored in. The byte
     // shuffle takes ~19% off a real XOR delta, so measuring the unshuffled
     // one rejects deltas that would in fact have paid off.
-    let xor = if itemsize > 1 {
-        crate::shuffle::shuffle(&xor, itemsize)
+    // The full it is weighed against too: fulls are shuffled since GPU-596,
+    // and an unshuffled one would look ~10% bigger than what a full costs.
+    let (xor, full) = if itemsize > 1 {
+        (
+            crate::shuffle::shuffle(&xor, itemsize),
+            std::borrow::Cow::Owned(crate::shuffle::shuffle(&target[..n], itemsize)),
+        )
     } else {
-        xor
+        (xor, std::borrow::Cow::Borrowed(&target[..n]))
     };
 
     match (
         compression::compress(&xor, compression),
-        compression::compress(&target[..n], compression),
+        compression::compress(&full, compression),
     ) {
         (Ok(delta_c), Ok(full_c)) if !full_c.is_empty() => {
             (delta_c.len() as f64) < (full_c.len() as f64) * max_ratio

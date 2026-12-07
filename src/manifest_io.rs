@@ -87,8 +87,12 @@ pub const RANKS_FILE: &str = "ranks.json";
 /// Where the records since the last index are, one directory a generation.
 pub const JOURNAL_DIR: &str = "journal";
 
-/// The first version with a journal and checksums.
-pub const FORMAT_VERSION: u32 = 4;
+/// 4 was the first version with a journal and checksums. 5 shuffles full
+/// tensors too (GPU-596): a Moonclip of format 4 would read such a full as
+/// it was stored, planes and all, and a full's raw bytes are not checked
+/// again after decompression. So it has to refuse the store, which it does
+/// for any format above its own.
+pub const FORMAT_VERSION: u32 = 5;
 
 /// What starts a file's checksum line.
 const SEAL: &[u8] = b"\nxxh3:";
