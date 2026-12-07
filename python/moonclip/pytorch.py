@@ -207,6 +207,32 @@ _DTYPE_MAP = {name: getattr(torch, name) for name in _DTYPE_NAMES if hasattr(tor
 _DIRECT_DTYPES = set(_DTYPE_MAP.values())
 
 
+def _refuse_unstorable(tensor: "torch.Tensor", where: str) -> None:
+    """Raise at save time for a tensor no checkpoint could give back.
+
+    A tensor whose dtype is not in `_DTYPE_MAP` used to be saved anyway: in
+    the pickled part of the checkpoint, which the safe unpickler refuses to
+    rebuild (GPU-538), or as bytes no dtype rebuilds. Either way the save went
+    through and the load failed, long after the run that wrote it.
+    """
+    if tensor.dtype in _DIRECT_DTYPES:
+        return
+    if tensor.is_quantized:
+        hint = (
+            "A quantized tensor's scale and zero point live on the tensor, not "
+            "in its buffer, so its bytes alone are integers nobody can turn back "
+            "into numbers. Save `tensor.dequantize()`, and quantize again after "
+            "loading."
+        )
+    else:
+        hint = "Convert it to a dtype Moonclip stores before saving."
+    raise ValueError(
+        f"{where} is a tensor of dtype {tensor.dtype}, which Moonclip cannot "
+        f"store in a way that loads back. {hint} Stored dtypes: "
+        f"{', '.join(sorted(_DTYPE_MAP))}."
+    )
+
+
 #: A snapshot id is a UUID in its canonical form, always this many characters.
 _SNAP_ID_LEN = 36
 
@@ -383,6 +409,8 @@ def _flatten_state(
             "shape": list(t.shape),
             "dtype": str(t.dtype).replace("torch.", ""),
         }
+    if torch.is_tensor(value):
+        _refuse_unstorable(value, f"a tensor of {key_prefix}")
     if isinstance(value, dict):
         return {
             k: _flatten_state(v, key_prefix, counter, out_tensors, staging)
@@ -418,6 +446,7 @@ def _flatten_and_extract_tensors(
     cannot address stay on the byte path.
     """
     if torch.is_tensor(val):
+        _refuse_unstorable(val, prefix)
         t = (staging or _default_staging()).to_host(prefix, val)
         shape = list(t.shape)
         dtype = str(t.dtype).replace("torch.", "")
@@ -816,7 +845,9 @@ class CheckpointManager:
                         "dtype": str(t.dtype).replace("torch.", ""),
                     }
                 else:
-                    # Non-tensor or exotic dtype: keep it in the template
+                    if torch.is_tensor(param):
+                        _refuse_unstorable(param, f"model/{name}")
+                    # Not a tensor: plain data, kept in the template.
                     template[name] = param
             all_tensors["model._metadata"] = ([], "uint8", pickle.dumps(template))
 

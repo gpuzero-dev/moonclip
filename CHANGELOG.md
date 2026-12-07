@@ -17,6 +17,12 @@
   the training thread in between had already emptied the count, and the
   subtraction panicked in a debug build and wrapped in a release one. The
   delta is no longer counted, only the full that replaces it.
+- **A tensor no checkpoint can give back is refused when saved (GPU-600).**
+  A quantized tensor, or any dtype Moonclip does not store, used to be saved
+  in the pickled part of the checkpoint or as bytes nothing rebuilds, and the
+  load failed. `save()` and `flatten_state_dict` now raise `ValueError` naming
+  the tensor, before anything is written; for a quantized one, the error says
+  to save `dequantize()`.
 
 ## 0.4.10 — 2026-12-07
 

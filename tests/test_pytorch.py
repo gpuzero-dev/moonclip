@@ -250,23 +250,16 @@ class TestFlattenAsTensors:
         assert info["is_delta"] is True
         assert info["skipped_tensors"] > 15  # 10 layers x 2 params, one touched
 
-    def test_exotic_dtypes_stay_on_the_byte_path(self):
-        """The extension cannot address every dtype; those must not be handed
-        to it as tensors. A quantized tensor is one: its scale is not in the
-        buffer. complex64 used to be, and is direct since the extension takes
-        it."""
+    def test_every_stored_dtype_goes_to_the_extension_as_a_tensor(self):
+        """complex64 used to stay on the byte path; the extension takes it, so
+        it goes direct like the rest."""
         from moonclip import flatten_state_dict
 
-        state = {
-            "weight": torch.randn(4, 4),
-            "spectrum": torch.randn(4, dtype=torch.complex64),
-            "q": torch.quantize_per_tensor(torch.randn(4), 0.1, 0, torch.qint8),
-        }
+        state = {"weight": torch.randn(4, 4), "spectrum": torch.randn(4, dtype=torch.complex64)}
         flat, _ = flatten_state_dict(state, "model", as_tensors=True)
 
         assert torch.is_tensor(flat["model/weight"])
         assert torch.is_tensor(flat["model/spectrum"])
-        assert not torch.is_tensor(flat["model/q"])
 
 
 class TestRawTensorGuards:
@@ -468,6 +461,37 @@ def _torch_dtypes():
         (name, value) for name, value in vars(torch).items()
         if isinstance(value, torch.dtype) and not name.startswith("_")
     )
+
+
+class TestUnstorableTensorsAreRefusedAtSave:
+    """A tensor no checkpoint can give back - a quantized one, whose scale is
+    not in its buffer - used to be saved anyway and fail at load. It is
+    refused when saved, saying what to do, and nothing is written."""
+
+    @staticmethod
+    def _quantized():
+        return torch.quantize_per_tensor(torch.randn(8), 0.1, 0, torch.qint8)
+
+    def test_in_a_model(self, tmp_path):
+        model = torch.nn.Module()
+        model.register_buffer("q", self._quantized())
+        mgr = CheckpointManager(storage_root=str(tmp_path), async_save=False)
+        with pytest.raises(ValueError, match=r"model/q .*dequantize"):
+            mgr.save(step=1, model=model)
+        assert mgr.list_snapshots() == [], "a refused save wrote a snapshot"
+
+    def test_in_extra_state(self, tmp_path):
+        mgr = CheckpointManager(storage_root=str(tmp_path), async_save=False)
+        with pytest.raises(ValueError, match="dequantize"):
+            mgr.save(step=1, extra={"calibration": {"q": self._quantized()}})
+        assert mgr.list_snapshots() == []
+
+    @pytest.mark.parametrize("as_tensors", [False, True])
+    def test_in_flatten_state_dict(self, as_tensors):
+        from moonclip import flatten_state_dict
+
+        with pytest.raises(ValueError, match=r"model/q .*dequantize"):
+            flatten_state_dict({"q": self._quantized()}, "model", as_tensors=as_tensors)
 
 
 class TestEveryStoredDtypeLoads:
