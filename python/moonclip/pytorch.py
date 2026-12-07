@@ -840,9 +840,10 @@ class CheckpointManager:
         Model weights use per-tensor delta tracking: unchanged tensors are
         skipped entirely (zero I/O) and changed tensors use XOR delta + zstd.
 
-        Optimizer, scheduler, and scaler state are saved as single compressed
-        blobs (their internal buffers change entirely every step, making
-        per-tensor delta tracking counterproductive).
+        Optimizer, scheduler, scaler and ``extra`` state are saved a tensor at
+        a time as well (``exp_avg``, ``exp_avg_sq``, ...), each hashed and
+        compressed on its own; only the non-tensor skeleton is pickled, into
+        ``<prefix>._metadata`` (GPU-538).
         """
         all_tensors = {}
 
@@ -1047,22 +1048,29 @@ class CheckpointManager:
                 ...
                 mgr.save(step=step, model=model, optimizer=optimizer)
         """
-        snaps = self.list_snapshots()
-        if not snaps:
+        # A save still in flight is a checkpoint: `list_snapshots` does not
+        # wait for it, so without this a resume right after a save could see
+        # an empty store, or an older newest, than the one `load_latest` reads.
+        self.flush()
+        if not self.list_snapshots():
             self.last_resume_metadata = {}
             return 0
 
-        snap_id, state_dicts = self.load_latest(
+        snap_id, _ = self.load_latest(
             model=model,
             optimizer=optimizer,
             scheduler=scheduler,
             scaler=scaler,
         )
 
-        last_step = snaps[-1]["step"]
-        self.last_resume_metadata = snaps[-1].get("metadata", {})
-
-        return last_step + 1
+        # The step and metadata of the snapshot that was loaded, not of the
+        # newest in a listing (GPU-616). Two questions asked apart can get
+        # two answers - on another rank the listing is that rank's manifest,
+        # the load rank 0's choice - and a run resumed at a step its weights
+        # were not from.
+        loaded = self.describe(snap_id)
+        self.last_resume_metadata = loaded.get("metadata", {})
+        return loaded["step"] + 1
 
     def merge_now(self):
         self._mgr.merge_now()
@@ -1255,6 +1263,7 @@ class CheckpointManager:
         metric_name: str = "val_loss",
         lower_is_better: bool = True,
         metadata: Optional[Dict[str, str]] = None,
+        extra: Optional[Dict[str, Any]] = None,
     ) -> Optional[str]:
         """
         Save a checkpoint only if the metric improves.
@@ -1270,6 +1279,7 @@ class CheckpointManager:
             metric_name: Name of the metric for metadata.
             lower_is_better: If True, lower metric = better (loss).
                              If False, higher = better (accuracy).
+            extra: More state to save beside the model, as in ``save``.
 
         Usage:
             val_loss = evaluate(model)
@@ -1298,6 +1308,7 @@ class CheckpointManager:
             optimizer=optimizer,
             scheduler=scheduler,
             scaler=scaler,
+            extra=extra,
             metadata=meta,
         )
         _emit(f"[Moonclip] New best {metric_name}={metric:.6f} at step {step}")
@@ -1311,9 +1322,12 @@ class CheckpointManager:
         scheduler: Optional[Any] = None,
         scaler: Optional[Any] = None,
         metadata: Optional[Dict[str, str]] = None,
+        extra: Optional[Dict[str, Any]] = None,
     ) -> str:
         """
         Save a final checkpoint and merge all deltas.
+
+        ``extra`` is more state to save beside the model, as in ``save``.
 
         Call at the end of training. Saves, merges pending deltas,
         and optionally syncs to remote storage.
@@ -1330,6 +1344,7 @@ class CheckpointManager:
             optimizer=optimizer,
             scheduler=scheduler,
             scaler=scaler,
+            extra=extra,
             metadata=meta,
         )
         self.merge_now()

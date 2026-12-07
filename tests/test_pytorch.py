@@ -45,6 +45,34 @@ class TestCheckpointManager:
         assert torch.allclose(model.weight.data, original_weight)
         assert torch.allclose(model.bias.data, original_bias)
 
+    def test_resume_reports_the_step_it_loaded(self, tmp_path, monkeypatch):
+        # GPU-616: step and metadata come from the snapshot `load_latest`
+        # read, not from a listing, which can name another one.
+        mgr = CheckpointManager(storage_root=str(tmp_path))
+        model = torch.nn.Linear(8, 4)
+        mgr.save(step=1, model=model, metadata={"tag": "one"})
+        mgr.save(step=2, model=model, metadata={"tag": "two"})
+        stale = [{"step": 1, "metadata": {"tag": "one"}}]
+        monkeypatch.setattr(mgr, "list_snapshots", lambda: stale)
+        assert mgr.resume(model=model) == 3
+        assert mgr.last_resume_metadata["tag"] == "two"
+
+    def test_a_save_in_flight_is_resumed_from(self, tmp_path):
+        mgr = CheckpointManager(storage_root=str(tmp_path))
+        model = torch.nn.Linear(8, 4)
+        mgr.save(step=7, model=model)
+        assert mgr.resume(model=model) == 8
+
+    def test_save_best_and_save_final_take_extra(self, tmp_path):
+        mgr = CheckpointManager(storage_root=str(tmp_path))
+        model = torch.nn.Linear(8, 4)
+        extra = {"ema": {"w": torch.arange(4.0)}}
+        best = mgr.save_best(1, metric=0.5, model=model, extra=extra)
+        final = mgr.save_final(2, model=model, extra=extra)
+        for snap_id in (best, final):
+            names = [t["name"] for t in mgr.describe(snap_id)["tensors"]]
+            assert any(name.startswith("extra/ema") for name in names), names
+
     def test_load_latest(self, tmp_path):
         mgr = CheckpointManager(storage_root=str(tmp_path))
         model = torch.nn.Linear(8, 4)

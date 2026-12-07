@@ -14,6 +14,15 @@
   the upload, and a `memoryview` copied an element at a time (0.68 s for
   64 MiB, now 0.25 s).
 
+### Fixed
+
+- **`CheckpointManager.resume` returns the step of what it loaded
+  (GPU-616).** It took step and metadata from `list_snapshots()`, which does
+  not wait for a save in flight, while the load does: right after a save it
+  could return 0, or the step before the weights it had just restored. It
+  now waits for the saves in flight and reads both off the loaded snapshot.
+- `save_best` and `save_final` take `extra`, as `save` does (GPU-616).
+
 ## 0.4.13 — 2026-12-07
 
 ### Changed
