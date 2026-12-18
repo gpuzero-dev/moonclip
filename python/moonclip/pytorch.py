@@ -449,6 +449,7 @@ def _flatten_and_extract_tensors(
     tensors_out: dict,
     as_tensors: bool = False,
     staging: Optional["_PinnedStaging"] = None,
+    pending_bytes: Optional[list] = None,
 ) -> Any:
     """
     Recursively walks val (which can be dict, list, tuple, tensor, etc.).
@@ -460,14 +461,26 @@ def _flatten_and_extract_tensors(
     `tensors_out` as tensors instead of bytes, so the byte copy happens in Rust
     (in parallel, with the GIL released) rather than here. Dtypes the extension
     cannot address stay on the byte path.
+
+    When `pending_bytes` is provided, tensors destined for the byte path are
+    collected there instead of read immediately, so the caller can wait for
+    asynchronous pinned device-to-host copies (`staging.finish()`) before
+    reading host memory.
     """
     if torch.is_tensor(val):
         _refuse_unstorable(val, prefix)
-        t = (staging or _default_staging()).to_host(prefix, val)
+        use_staging = as_tensors or pending_bytes is not None
+        t = (
+            (staging or _default_staging()).to_host(prefix, val)
+            if use_staging
+            else val.detach().cpu().contiguous()
+        )
         shape = list(t.shape)
         dtype = str(t.dtype).replace("torch.", "")
         if as_tensors and t.dtype in _DIRECT_DTYPES:
             tensors_out[prefix] = t
+        elif pending_bytes is not None:
+            pending_bytes.append((prefix, shape, dtype, t))
         else:
             tensors_out[prefix] = (shape, dtype, _tensor_to_bytes(t))
         return {
@@ -477,17 +490,23 @@ def _flatten_and_extract_tensors(
         }
     elif isinstance(val, dict):
         return {
-            k: _flatten_and_extract_tensors(v, f"{prefix}/{k}", tensors_out, as_tensors, staging)
+            k: _flatten_and_extract_tensors(
+                v, f"{prefix}/{k}", tensors_out, as_tensors, staging, pending_bytes
+            )
             for k, v in val.items()
         }
     elif isinstance(val, list):
         return [
-            _flatten_and_extract_tensors(v, f"{prefix}/{idx}", tensors_out, as_tensors, staging)
+            _flatten_and_extract_tensors(
+                v, f"{prefix}/{idx}", tensors_out, as_tensors, staging, pending_bytes
+            )
             for idx, v in enumerate(val)
         ]
     elif isinstance(val, tuple):
         return tuple(
-            _flatten_and_extract_tensors(v, f"{prefix}/{idx}", tensors_out, as_tensors, staging)
+            _flatten_and_extract_tensors(
+                v, f"{prefix}/{idx}", tensors_out, as_tensors, staging, pending_bytes
+            )
             for idx, v in enumerate(val)
         )
     else:
@@ -544,12 +563,20 @@ def flatten_state_dict(
     """
     staging = staging or _default_staging()
     tensors_out: dict = {}
-    metadata = _flatten_and_extract_tensors(
-        state_dict, prefix, tensors_out, as_tensors, staging
-    )
+    pending_bytes: list = []
+    try:
+        metadata = _flatten_and_extract_tensors(
+            state_dict, prefix, tensors_out, as_tensors, staging, pending_bytes
+        )
+    except BaseException:
+        staging.finish()
+        raise
     # The device copies were queued, not completed. Nothing may read these
-    # buffers until they land.
+    # buffers until they land — including converting staged host tensors into
+    # raw bytes on the default `as_tensors=False` path.
     staging.finish()
+    for name, shape, dtype, tensor in pending_bytes:
+        tensors_out[name] = (shape, dtype, _tensor_to_bytes(tensor))
     tensors_out[f"{prefix}._metadata"] = ([], "uint8", pickle.dumps(metadata))
     return tensors_out, metadata
 

@@ -781,6 +781,49 @@ class TestOneCopyOfEachTensor:
         again = staging.to_host("model/head.weight", shared)
         assert again is not embed
 
+    def test_flatten_state_dict_syncs_device_copies_before_reading_bytes(self, monkeypatch):
+        """With as_tensors=False, pinned device-to-host copies are queued
+        asynchronously; reading host bytes before staging.finish() would save
+        stale buffer contents instead of the tensor's current weights."""
+        import moonclip.pytorch as mp
+
+        class OnDevice(torch.Tensor):
+            @property
+            def is_cuda(self):
+                return True
+
+        deferred = []
+
+        class DelayedBuffer(torch.Tensor):
+            def copy_(self, src, non_blocking=False):
+                # Simulate an in-flight async DMA: host memory stays zeroed
+                # until torch.cuda.synchronize() lands the transfer.
+                if non_blocking:
+                    deferred.append((self, src.detach().clone()))
+                    return self
+                return super().copy_(src, non_blocking=non_blocking)
+
+        def fake_empty(*args, pin_memory=False, **kwargs):
+            return torch.zeros(*args, **kwargs).as_subclass(DelayedBuffer)
+
+        def fake_sync():
+            while deferred:
+                buf, src = deferred.pop(0)
+                buf.as_subclass(torch.Tensor).copy_(src.as_subclass(torch.Tensor), non_blocking=False)
+
+        monkeypatch.setattr(mp.torch, "empty", fake_empty)
+        monkeypatch.setattr(mp.torch.cuda, "synchronize", fake_sync)
+
+        expected = torch.arange(1, 17, dtype=torch.float32).reshape(4, 4)
+        state = {"weight": expected.clone().as_subclass(OnDevice)}
+        staging = mp._PinnedStaging(enabled=True)
+
+        tensors, _meta = mp.flatten_state_dict(state, "model", as_tensors=False, staging=staging)
+        shape, dtype, raw = tensors["model/weight"]
+        rebuilt = mp._tensor_from_raw(shape, dtype, raw)
+        assert torch.equal(rebuilt, expected)
+
+
 
 class TestUnflattenStateDict:
     """`flatten_state_dict` is public; until 0.0.9 its inverse was not.
