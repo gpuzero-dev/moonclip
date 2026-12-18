@@ -105,7 +105,8 @@ fn get_element_size(dtype: &str) -> PyResult<usize> {
         | "torch.float8_e4m3fnuz"
         | "torch.float8_e5m2fnuz"
         | "torch.float8_e8m0fnu"
-        | "torch.float8_e4m3b11fnuz" => Ok(1),
+        | "torch.float8_e4m3b11fnuz"
+        | "torch.float8_e5m3fnu" => Ok(1),
         // The quantized dtypes (`qint8`, `quint8`, `qint32`, `quint4x2`,
         // `quint2x4`) are absent on purpose, and unlike the float8 case that
         // absence is not an oversight waiting to be filled in. Their scale

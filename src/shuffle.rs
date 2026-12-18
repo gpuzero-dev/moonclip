@@ -173,7 +173,7 @@ pub fn element_size(dtype: &str) -> usize {
         // no planes to transpose: `shuffle` returns early on `itemsize <= 1`.
         "int8" | "uint8" | "bool" => 1,
         "float8_e4m3fn" | "float8_e5m2" | "float8_e4m3fnuz" | "float8_e5m2fnuz"
-        | "float8_e8m0fnu" | "float8_e4m3b11fnuz" => 1,
+        | "float8_e8m0fnu" | "float8_e4m3b11fnuz" | "float8_e5m3fnu" => 1,
         _ => 1,
     }
 }
@@ -301,6 +301,7 @@ mod tests {
             "float8_e5m2fnuz",
             "float8_e8m0fnu",
             "float8_e4m3b11fnuz",
+            "float8_e5m3fnu",
         ] {
             assert_eq!(element_size(fp8), 1, "{fp8}");
         }

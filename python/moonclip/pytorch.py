@@ -212,7 +212,7 @@ _DTYPE_NAMES = (
     "bool",
     "complex32", "complex64", "complex128",
     "float8_e4m3fn", "float8_e5m2", "float8_e4m3fnuz", "float8_e5m2fnuz",
-    "float8_e8m0fnu", "float8_e4m3b11fnuz",
+    "float8_e8m0fnu", "float8_e4m3b11fnuz", "float8_e5m3fnu",
 )
 _DTYPE_MAP = {name: getattr(torch, name) for name in _DTYPE_NAMES if hasattr(torch, name)}
 # Dtypes the Rust extension can ingest directly from a tensor's data_ptr.
