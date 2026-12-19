@@ -6,6 +6,12 @@ change, stores the others as a compressed XOR delta, and writes in the
 background, so a save holds the training loop only for the copy of the
 tensors.
 
+Use it on its own, with no account; or under
+[Ravex](https://github.com/gpuzero-dev/ravex), which can send a run's metrics to
+the free [GPU Zero](https://gpuzero.dev/?utm_source=github&utm_medium=readme&utm_campaign=moonclip)
+console, with a token and no cloud keys; or let GPU Zero start the GPUs too, in
+your own RunPod, vast.ai, Scaleway or AWS account.
+
 On dense pre-training, the least favourable case because Adam changes every
 parameter at every step, a save held the loop for 0.2 s where `torch.save`
 and torch's DCP took 1.1-2.7 s, and wrote a fifth less
