@@ -1,6 +1,6 @@
 [package]
 name = "moonclip"
-version = "0.5.0"
+version = "0.6.0"
 edition = "2021"
 # Set by rusty-s3 0.12, the highest MSRV among the dependencies (jiff 1.0
 # needs 1.85). Declared so a toolchain that is too old fails with that

@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.6.0 — 2026-12-26
 
 ### Added
 
@@ -15,6 +15,13 @@
   the window nor `compact` takes it.
 - `Bucket.put_file` uploads a file without holding it in memory, and
   `Bucket.delete` removes an object (GPU-644).
+- The dtype `torch.float8_e5m3fnu` of recent PyTorch.
+
+### Fixed
+
+- **`flatten_state_dict(as_tensors=False)` waits for the copies from the GPU
+  before it reads them.** It turned a tensor into bytes while its copy to host
+  memory could still be under way.
 
 ## 0.5.0 — 2026-12-07
 
