@@ -3903,3 +3903,120 @@ fn a_rewound_run_keeps_what_it_saves_since() {
         assert_eq!(resumed.load(snap.id).unwrap()["w"], data(snap.step), "step {}", snap.step);
     }
 }
+
+// ─── a run that is over (GPU-644) ───────────────────────────────────
+
+/// Every file of every snapshot under `storage`, by snapshot id.
+fn snapshot_ids_on(storage: &Arc<dyn StorageBackend>) -> Vec<String> {
+    let mut ids: Vec<String> = storage
+        .list("snapshots")
+        .unwrap()
+        .iter()
+        .filter_map(|path| path.split('/').nth(1).map(str::to_string))
+        .collect();
+    ids.sort();
+    ids.dedup();
+    ids
+}
+
+#[test]
+fn compacting_keeps_the_newest_the_pins_and_what_was_asked_here_and_on_the_remote() {
+    let remote_dir = tempfile::tempdir().unwrap();
+    let remote: Arc<dyn StorageBackend> = Arc::new(LocalStorage::new(remote_dir.path()).unwrap());
+    let dir = tempfile::tempdir().unwrap();
+    let local: Arc<dyn StorageBackend> = Arc::new(LocalStorage::new(dir.path()).unwrap());
+    let coord = Coordinator::new(Arc::clone(&local), remote_config(&remote)).unwrap();
+    // One full and seven deltas against it, then the full a run ends on.
+    for step in 1..=8u64 {
+        coord.save(step, evolving_state(step), HashMap::new()).unwrap();
+    }
+    coord.save_as(9, evolving_state(9), HashMap::new(), true).unwrap();
+    coord.flush().unwrap();
+    assert!(coord.pin(3).unwrap());
+
+    let dropped = coord.compact(&[5]).unwrap();
+    assert_eq!(dropped, vec![2, 4, 6, 7, 8]);
+    // Step 1 is what 3 and 5 are read through.
+    let left: Vec<u64> = coord.list_snapshots().iter().map(|s| s.step).collect();
+    assert_eq!(left, vec![1, 3, 5, 9]);
+    assert_eq!(snapshot_ids_on(&local).len(), 4);
+    assert_eq!(snapshot_ids_on(&remote), snapshot_ids_on(&local));
+    for snapshot in coord.list_snapshots() {
+        assert_eq!(coord.load(snapshot.id).unwrap()["w"], evolving_state(snapshot.step)[0].data);
+    }
+    assert_eq!(coord.compact(&[5]).unwrap(), Vec::<u64>::new(), "a second time finds nothing to do");
+    drop(coord);
+
+    // And a machine that has nothing resumes from it.
+    let fresh_dir = tempfile::tempdir().unwrap();
+    let fresh: Arc<dyn StorageBackend> = Arc::new(LocalStorage::new(fresh_dir.path()).unwrap());
+    let resumed = Coordinator::new(fresh, remote_config(&remote)).unwrap();
+    assert!(resumed.restore_from_remote().unwrap());
+    let (_, state) = resumed.load_latest().unwrap();
+    assert_eq!(state["w"], evolving_state(9)[0].data);
+}
+
+/// The newest is about to be the only way back: one that does not read has to
+/// be found while the others are still there.
+#[test]
+fn compacting_drops_nothing_when_the_newest_does_not_read_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let storage: Arc<dyn StorageBackend> = Arc::new(LocalStorage::new(dir.path()).unwrap());
+    let coord = make_coordinator(dir.path());
+    coord.save(1, evolving_state(1), HashMap::new()).unwrap();
+    let last = coord.save_as(2, evolving_state(2), HashMap::new(), true).unwrap();
+    coord.flush().unwrap();
+    // Inside the tensor's own bytes: most of the file is padding nobody reads.
+    let pack_path = format!("snapshots/{last}/rank_0.pack");
+    let header = storage.get_range(&pack_path, 0, pack::HEADER_LEN as usize).unwrap();
+    let (offset, length) = pack::decode_header(&header).expect("our own header");
+    let encoded = storage.get_range(&pack_path, offset, length as usize).unwrap();
+    let described: pack::PackDescriptor = serde_json::from_slice(&encoded).unwrap();
+    let tensor = &described.rank.tensors[0];
+    let mut bytes = storage.get(&pack_path).unwrap();
+    bytes[tensor.offset as usize + tensor.compressed_size as usize / 2] ^= 0xff;
+    storage.put(&pack_path, &bytes).unwrap();
+    drop(coord);
+
+    let coord = make_coordinator(dir.path());
+    assert!(coord.compact(&[]).is_err());
+    let left: Vec<u64> = coord.list_snapshots().iter().map(|s| s.step).collect();
+    assert_eq!(left, vec![1, 2]);
+}
+
+#[test]
+fn compacting_drops_nothing_when_the_remote_cannot_be_reached() {
+    let dir = tempfile::tempdir().unwrap();
+    let local: Arc<dyn StorageBackend> = Arc::new(LocalStorage::new(dir.path()).unwrap());
+    {
+        let coord = make_coordinator(dir.path());
+        coord.save(1, evolving_state(1), HashMap::new()).unwrap();
+        coord.save_as(2, evolving_state(2), HashMap::new(), true).unwrap();
+        coord.flush().unwrap();
+    }
+    let gone: Arc<dyn StorageBackend> = Arc::new(NoRemote);
+    let coord = Coordinator::new(local, remote_config(&gone)).unwrap();
+    assert!(coord.compact(&[]).is_err());
+    assert_eq!(coord.list_snapshots().len(), 2);
+}
+
+/// A bucket that answers nothing.
+struct NoRemote;
+
+impl StorageBackend for NoRemote {
+    fn put(&self, _: &str, _: &[u8]) -> Result<()> {
+        Err(MoonclipError::Storage("no route".into()))
+    }
+    fn get(&self, _: &str) -> Result<Vec<u8>> {
+        Err(MoonclipError::Storage("no route".into()))
+    }
+    fn exists(&self, _: &str) -> Result<bool> {
+        Err(MoonclipError::Storage("no route".into()))
+    }
+    fn delete(&self, _: &str) -> Result<()> {
+        Err(MoonclipError::Storage("no route".into()))
+    }
+    fn list(&self, _: &str) -> Result<Vec<String>> {
+        Err(MoonclipError::Storage("no route".into()))
+    }
+}

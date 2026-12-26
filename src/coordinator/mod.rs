@@ -33,6 +33,9 @@ use saver::{AsyncSaver, SaveJob};
 /// what any of them pinned.
 const PINS_FILE: &str = "pins.json";
 
+/// The raw bytes [`Coordinator::compact`] reads back at once.
+const COMPACT_READ_BYTES: u64 = 512 << 20;
+
 #[cfg(test)]
 mod tests;
 
@@ -759,6 +762,24 @@ impl Coordinator {
     /// Every pinned step in this store, oldest first.
     pub fn pinned_steps(&self) -> Vec<u64> {
         self.core.pinned_steps()
+    }
+
+    /// Reduce a store nobody will save to again to its newest snapshot
+    /// (GPU-644), and return the steps dropped, oldest first.
+    ///
+    /// What stays: the newest snapshot, the pinned ones, those at the steps of
+    /// `keep`, and the full any of them is computed against. A window is worth
+    /// its bytes while a run goes on; once it is over it is several fulls of
+    /// nearly the same state, held for as long as the bucket.
+    ///
+    /// **The newest is read back whole first**, checksums included, and put on
+    /// the remote: it becomes the only way back into the run, and retention's
+    /// second full (GPU-241) goes with the rest. Whatever fails before that
+    /// leaves the store as it was. After it the order is that of any eviction,
+    /// the manifest before the files, here and on the remote.
+    pub fn compact(&self, keep: &[u64]) -> Result<Vec<u64>> {
+        self.flush()?;
+        self.core.compact(keep)
     }
 
     /// Pull this store back from the remote, for a machine that has none.
@@ -1734,6 +1755,73 @@ impl Core {
     /// the one a resume reads; unpinning releases every snapshot at `step`,
     /// since a pin made before the rewind is held no less and only the step
     /// can still name it (GPU-602).
+    /// See [`Coordinator::compact`].
+    fn compact(&self, keep: &[u64]) -> Result<Vec<u64>> {
+        self.heal_manifest()?;
+        let newest = self.describe_latest()?;
+        // A few tensors at a time: whole, the state would be held in memory
+        // raw, beside whatever the machine is still doing.
+        let mut batch: Vec<String> = Vec::new();
+        let mut held = 0u64;
+        for tensor in &newest.tensors {
+            if held > 0 && held + tensor.raw_size > COMPACT_READ_BYTES {
+                self.load_tensors(newest.id, &std::mem::take(&mut batch))?;
+                held = 0;
+            }
+            held += tensor.raw_size;
+            batch.push(tensor.name.clone());
+        }
+        self.load_tensors(newest.id, &batch)?;
+        self.sync_now()?;
+
+        let mut manifest = self.lock_manifest();
+        self.sync_pins(&mut manifest)?;
+        // A merge or a save that got in between made another snapshot the
+        // newest, and that one was not read back.
+        if manifest.snapshots.iter().rev().find(|s| s.finalized).map(|s| s.id) != Some(newest.id) {
+            return Err(MoonclipError::Storage(
+                "the store changed while it was being compacted; nothing was dropped".into(),
+            ));
+        }
+        let mut kept: Vec<Uuid> = manifest
+            .snapshots
+            .iter()
+            // Not finalised is not judged here: another rank may be writing it.
+            .filter(|s| !s.finalized || s.pinned || s.id == newest.id || keep.contains(&s.step))
+            .map(|s| s.id)
+            .collect();
+        let bases: Vec<Uuid> = manifest
+            .snapshots
+            .iter()
+            .filter(|s| kept.contains(&s.id))
+            .filter_map(|s| s.base_snapshot_id)
+            .collect();
+        kept.extend(bases);
+        let doomed: Vec<Uuid> =
+            manifest.snapshots.iter().map(|s| s.id).filter(|id| !kept.contains(id)).collect();
+        if doomed.is_empty() {
+            return Ok(Vec::new());
+        }
+        // As in `drop_abandoned`: published before anything is unlinked, and
+        // the old list put back if that fails.
+        let previous = manifest.snapshots.clone();
+        let dropped = self.remove_snapshots(&mut manifest, &doomed)?;
+        if let Err(e) = self.persist_manifest(&mut manifest) {
+            manifest.snapshots = previous;
+            return Err(e);
+        }
+        drop(manifest);
+        crate::merger::unlink_snapshots(
+            &self.storage,
+            &self.pending_deletes,
+            &self.in_flight,
+            &dropped,
+            crate::inflight::RETENTION_UNLINK_WAIT,
+        );
+        self.sync_now()?;
+        Ok(dropped.iter().map(|s| s.step).collect())
+    }
+
     fn set_pinned(&self, step: u64, pinned: bool) -> Result<bool> {
         let mut manifest = self.lock_manifest();
         let mut at_step = manifest.snapshots.iter().filter(|s| s.step == step && s.finalized);

@@ -1,5 +1,18 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- **`MoonclipManager.compact(keep=[])` reduces the store of a run that is over
+  to its newest snapshot (GPU-644)**, the pinned ones and those at the steps of
+  `keep`, on disk and in the bucket. The newest is read back whole and uploaded
+  first; if either fails nothing is dropped.
+- **`moonclip.write_tensors` writes tensors of a snapshot as a safetensors or
+  `.pt` file (GPU-644)**, bit for bit, without the model in memory.
+- `Bucket.put_file` uploads a file without holding it in memory, and
+  `Bucket.delete` removes an object (GPU-644).
+
 ## 0.5.0 — 2026-12-07
 
 ### Changed

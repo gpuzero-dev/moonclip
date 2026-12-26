@@ -440,6 +440,27 @@ pub trait PartSink {
     fn overwrite(&mut self, offset: u64, bytes: &[u8]) -> Result<()>;
 }
 
+/// Copy a file of this machine into `to`, a piece at a time.
+pub fn put_file(to: &dyn StorageBackend, rel_path: &str, source: &std::path::Path) -> Result<()> {
+    use std::io::Read;
+
+    let mut file = std::fs::File::open(source)?;
+    let size = file.metadata()?.len();
+    let mut piece = vec![0u8; 8 << 20];
+    to.put_exact_streamed(rel_path, size, &mut |sink| {
+        let mut left = size;
+        while left > 0 {
+            let want = piece.len().min(usize::try_from(left).unwrap_or(usize::MAX));
+            // Not `read`: a file cut short under the upload is an error, never
+            // an object that is shorter than what it says it is.
+            file.read_exact(&mut piece[..want])?;
+            sink.append(&piece[..want])?;
+            left -= want as u64;
+        }
+        Ok(())
+    })
+}
+
 /// The sink a backend without a streamed write gets: the bytes gather in
 /// memory and go out in one `put_parts` once the writer is done.
 pub(crate) struct BufferedSink(pub(crate) Vec<u8>);
@@ -739,6 +760,22 @@ impl StorageBackend for LocalStorage {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_file_is_put_whole_whatever_its_size() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = LocalStorage::new(dir.path().join("store")).unwrap();
+        let source = dir.path().join("model");
+        // Nothing, less than a piece, and pieces with a rest.
+        for size in [0usize, 5, (8 << 20) * 2 + 3] {
+            let bytes: Vec<u8> = (0..size).map(|i| (i % 251) as u8).collect();
+            std::fs::write(&source, &bytes).unwrap();
+            put_file(&store, "a/model", &source).unwrap();
+            assert!(std::fs::read(dir.path().join("store/a/model")).unwrap() == bytes, "{size} bytes");
+        }
+        assert!(put_file(&store, "a/none", &dir.path().join("none")).is_err());
+        assert!(!store.exists("a/none").unwrap());
+    }
 
     /// A file still being written is not in the store yet, and a listing that
     /// showed it handed the remote sync a temporary name to upload (GPU-262).

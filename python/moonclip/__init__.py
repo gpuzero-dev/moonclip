@@ -7,6 +7,7 @@ if TYPE_CHECKING:
     # __getattr__ below, so that `import moonclip` does not pull in torch;
     # without this block they are invisible to static analysis and every name
     # in __all__ but not in the module body is reported as an error.
+    from moonclip.export import write_tensors
     from moonclip.pytorch import (
         CheckpointManager,
         TensorStub,
@@ -32,6 +33,9 @@ def __getattr__(name):
     if name == "TensorStub":
         from moonclip.pytorch import TensorStub
         return TensorStub
+    if name == "write_tensors":
+        from moonclip.export import write_tensors
+        return write_tensors
     raise AttributeError(f"module 'moonclip' has no attribute {name!r}")
 
 
@@ -43,5 +47,6 @@ __all__ = [
     "unflatten_state_dict",
     "describe_state_dict",
     "TensorStub",
+    "write_tensors",
     "__version__",
 ]

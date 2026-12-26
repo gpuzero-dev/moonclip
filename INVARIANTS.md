@@ -36,6 +36,7 @@ because it is a state machine over a file system.
 | What a save writes of the manifest does not grow with the store: one journal record, and the whole index once every `n / 2` saves. | Test: `a_save_writes_as_much_manifest_with_800_snapshots_as_with_100` (bytes, not time; fails at 4x with the journal off) | GPU-566: the index was written whole at every save, 1.25 MB at 4000 snapshots. |
 | `load_latest` does not fail because the merger is running. | Property, same | Broken and fixed (GPU-564): a full merge republished the chosen snapshot under a new id between the choice and the read. Only found when the timing lines up. |
 | Ranks sharing a store each load their own shard, through the manager that saved and through a fresh one. | Property: `every_rank_loads_its_own_shard` | GPU-316, 0.0.6 |
+| A compaction leaves the newest snapshot, the pins, the steps asked for and their fulls, here and on the remote, and drops nothing unless the newest read back whole and reached the remote. | Property: `every_history_leaves_a_store_that_restores` (`Compact`); tests `compacting_drops_nothing_when_*` | GPU-644 |
 | A panic inside a save leaves a manager that still saves and loads. | Property: `a_panic_inside_a_save_does_not_wall_off_the_manager` | 0.1.0 |
 
 ## The remote

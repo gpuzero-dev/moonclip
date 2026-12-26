@@ -166,6 +166,8 @@ enum Op {
     Pin(usize),
     Unpin(usize),
     Merge,
+    /// Reduce the store to its newest, its pins and one step asked for (GPU-644).
+    Compact(usize),
     /// With `fail_after`, the link drops after that many writes of the sync.
     Sync { fail_after: Option<usize>, deletes_fail: bool },
     /// Drop the coordinator and open the store again, as a resumed run does.
@@ -201,6 +203,7 @@ fn op() -> impl Strategy<Value = Op> {
         1 => any::<usize>().prop_map(Op::Pin),
         1 => any::<usize>().prop_map(Op::Unpin),
         1 => Just(Op::Merge),
+        1 => any::<usize>().prop_map(Op::Compact),
         2 => (prop::option::weighted(0.5, 0usize..12), any::<bool>())
             .prop_map(|(fail_after, deletes_fail)| Op::Sync { fail_after, deletes_fail }),
         1 => settings().prop_map(Op::Reopen),
@@ -403,6 +406,35 @@ fn run_ops(start: Settings, merger: Option<(usize, usize)>, async_save: bool, op
                 Ok(()) | Err(MoonclipError::NotFound(_)) => {}
                 Err(e) => return Err(TestCaseError::fail(format!("merge: {e}"))),
             },
+            Op::Compact(i) => {
+                coord.flush().unwrap();
+                let steps: Vec<u64> = coord.list_snapshots().iter().map(|s| s.step).collect();
+                let keep: Vec<u64> = steps.get(i % steps.len().max(1)).copied().into_iter().collect();
+                match coord.compact(&keep) {
+                    Ok(_) if merger.is_none() => {
+                        let listed = coord.list_snapshots();
+                        let bases: Vec<_> = listed.iter().filter_map(|i| coord.describe(i.id).ok()?.base_snapshot_id).collect();
+                        let last = listed.last().map(|i| i.id);
+                        for i in &listed {
+                            prop_assert!(Some(i.id) == last || keep.contains(&i.step) || pins.contains(&i.step) || bases.contains(&i.id)
+                                || coord.pinned_steps().contains(&i.step), "step {} outlived a compaction: {}", i.step, listing(&coord));
+                        }
+                        for step in &keep {
+                            prop_assert!(listed.iter().any(|i| i.step == *step), "step {} asked for is gone: {}", step, listing(&coord));
+                        }
+                        // It leaves the remote whole too.
+                        let (_d, restored) = restore(&remote, &settings)?;
+                        let Some((c, w, s)) = restored else { return Err(TestCaseError::fail("nothing on the remote after a compaction")) };
+                        prop_assert!(Some(s) == newest.map(|(_, s)| s) || Some(&w) == newest.map(|(_, s)| &saved[&s]), "the remote restores seq {s}");
+                        check_store(&c, &saved, None)?;
+                        remote_seq = Some(s);
+                    }
+                    // An empty store, or a merge that got in between.
+                    Ok(_) | Err(MoonclipError::NotFound(_)) => {}
+                    Err(_) if merger.is_some() => {}
+                    Err(e) => return Err(TestCaseError::fail(format!("compact: {e}"))),
+                }
+            }
             Op::Sync { fail_after, deletes_fail } => {
                 coord.flush().unwrap();
                 // A refused delete is retried at the next sync (GPU-477): the

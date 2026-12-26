@@ -721,6 +721,16 @@ impl MoonclipManager {
         Ok(self.inner.sync_prefix(prefix)?)
     }
 
+    /// Reduce a finished run's store to its newest snapshot, the pinned ones
+    /// and those at the steps of `keep`, here and in the bucket (GPU-644).
+    ///
+    /// Returns the steps dropped. The newest is read back and uploaded first,
+    /// and nothing is dropped unless both went well.
+    #[pyo3(signature = (keep = Vec::new()))]
+    fn compact(&self, py: Python<'_>, keep: Vec<u64>) -> PyResult<Vec<u64>> {
+        Ok(py.detach(|| self.inner.compact(&keep))?)
+    }
+
     // These three take the manifest's lock, and the first two write it - on
     // Windows retrying for up to 5 s while a reader holds it - so the GIL is
     // released for them as for every other call that waits (GPU-615).
@@ -831,6 +841,19 @@ impl Bucket {
             }
         };
         py.detach(|| self.inner.put(path, bytes))
+            .map_err(|error| pyo3::exceptions::PyOSError::new_err(error.to_string()))
+    }
+
+    /// Write the file at `source` as the whole object, read as it is sent, so
+    /// one of many gigabytes takes no memory of its size (GPU-644).
+    fn put_file(&self, py: Python<'_>, path: &str, source: std::path::PathBuf) -> PyResult<()> {
+        py.detach(|| crate::storage::put_file(&self.inner, path, &source))
+            .map_err(|error| pyo3::exceptions::PyOSError::new_err(error.to_string()))
+    }
+
+    /// Remove the object; one that is not there is no error.
+    fn delete(&self, py: Python<'_>, path: &str) -> PyResult<()> {
+        py.detach(|| self.inner.delete(path))
             .map_err(|error| pyo3::exceptions::PyOSError::new_err(error.to_string()))
     }
 
