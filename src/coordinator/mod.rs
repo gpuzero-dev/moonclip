@@ -51,6 +51,11 @@ pub struct CoordinatorConfig {
     /// [`crate::delta::pays_off`].
     pub delta_max_ratio: f64,
     pub merger: Option<MergerConfig>,
+    /// Keep for good the state of every this many steps (GPU-646): the first
+    /// save at or past each multiple is written as a full and pinned, so
+    /// neither retention nor [`Coordinator::compact`] takes it. For the points
+    /// of a run somebody means to branch from, which a window drops as it moves.
+    pub keep_every: Option<u64>,
     pub remote_storage: Option<Arc<dyn StorageBackend>>,
     pub remote_sync: Option<RemoteSyncConfig>,
     /// Target dtype for saving float tensors, chosen per tensor name.
@@ -97,6 +102,7 @@ impl Default for CoordinatorConfig {
             lineage: LineageConfig::default(),
             delta_max_ratio: 0.95,
             merger: None,
+            keep_every: None,
             remote_storage: None,
             remote_sync: None,
             save_dtype: DTypePolicy::none(),
@@ -351,6 +357,11 @@ impl Coordinator {
                     .into(),
             ));
         }
+        if config.keep_every.is_some_and(|n| n == 0 || config.world_size != 1) {
+            return Err(MoonclipError::Config(
+                "keep_every needs a single-rank store and at least one step".into(),
+            ));
+        }
         let mut config = config;
         if let Some(window) = config.retention.window_steps {
             // The writer's time is measured on the single-rank save path; a
@@ -555,7 +566,9 @@ impl Coordinator {
         match self.core.cadence {
             Some(ref cadence) => {
                 let upload = self.core.syncer.as_ref().and_then(|s| s.upload_time());
-                cadence.wants(step, upload)
+                // The cadence is told of the step whatever comes of it.
+                let wanted = cadence.wants(step, upload);
+                wanted || self.core.config.keep_every.is_some_and(|n| step > 0 && step.is_multiple_of(n))
             }
             None => true,
         }
@@ -933,7 +946,14 @@ impl Core {
         // Before the base is chosen: a base from the history this save leaves
         // behind would be dropped with it.
         let abandoned = self.drop_abandoned(&mut manifest, step)?;
+        // The first save past a multiple, not the save at it: a caller that
+        // saves on its own cadence may never save at one.
+        let kept_for_good = self.config.keep_every.is_some_and(|n| {
+            let before = manifest.snapshots.iter().filter(|s| s.finalized && s.step < step).map(|s| s.step).max();
+            step / n > before.unwrap_or(0) / n
+        });
         let force_full = full
+            || kept_for_good
             || manifest.should_force_full(step)
             || self.cadence.as_ref().is_some_and(|c| c.wants_full());
         let base_snap = if force_full {
@@ -1042,6 +1062,10 @@ impl Core {
             &evicted,
             crate::inflight::RETENTION_UNLINK_WAIT,
         );
+
+        if kept_for_good {
+            self.set_pinned(step, true)?;
+        }
 
         // Notify merger
         if let Some(ref merger) = self.merger {

@@ -148,11 +148,12 @@ struct Settings {
     zstd: bool,
     /// Rollback fulls every this many steps, at most this many kept.
     rollback: Option<(u64, usize)>,
+    keep_every: Option<u64>,
 }
 
 impl Settings {
     fn plain(full_every: u64, zstd: bool) -> Self {
-        Settings { full_every, max_fulls: 3, max_deltas: 5, max_total: None, window: None, zstd, rollback: None }
+        Settings { full_every, max_fulls: 3, max_deltas: 5, max_total: None, window: None, zstd, rollback: None, keep_every: None }
     }
 }
 
@@ -189,10 +190,10 @@ enum Op {
 fn settings() -> impl Strategy<Value = Settings> {
     (
         (1u64..12, 1usize..4, 0usize..5, prop::option::of(1usize..8)),
-        (prop::option::of(1u64..20), any::<bool>(), prop::option::weighted(0.3, (1u64..6, 0usize..3))),
+        (prop::option::of(1u64..20), any::<bool>(), prop::option::weighted(0.3, (1u64..6, 0usize..3)), prop::option::weighted(0.3, 1u64..9)),
     )
-        .prop_map(|((full_every, max_fulls, max_deltas, max_total), (window, zstd, rollback))| Settings {
-            full_every, max_fulls, max_deltas, max_total, window, zstd, rollback,
+        .prop_map(|((full_every, max_fulls, max_deltas, max_total), (window, zstd, rollback, keep_every))| Settings {
+            full_every, max_fulls, max_deltas, max_total, window, zstd, rollback, keep_every,
         })
 }
 
@@ -257,6 +258,7 @@ fn config(s: &Settings, merger: Option<(usize, usize)>, async_save: bool, remote
             max_rollback_snapshots: s.rollback.map_or(0, |r| r.1),
         },
         merger: merger.map(|(stride, max_chain_depth)| MergerConfig { stride, max_chain_depth }),
+        keep_every: s.keep_every,
         remote_storage: Some(Arc::clone(remote) as Arc<dyn StorageBackend>),
         // Only `sync_now`: the remote's state is then a function of the history.
         remote_sync: Some(RemoteSyncConfig { sync_every_n_saves: 0 }),

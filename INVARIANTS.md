@@ -37,6 +37,7 @@ because it is a state machine over a file system.
 | `load_latest` does not fail because the merger is running. | Property, same | Broken and fixed (GPU-564): a full merge republished the chosen snapshot under a new id between the choice and the read. Only found when the timing lines up. |
 | Ranks sharing a store each load their own shard, through the manager that saved and through a fresh one. | Property: `every_rank_loads_its_own_shard` | GPU-316, 0.0.6 |
 | A compaction leaves the newest snapshot, the pins, the steps asked for and their fulls, here and on the remote, and drops nothing unless the newest read back whole and reached the remote. | Property: `every_history_leaves_a_store_that_restores` (`Compact`); tests `compacting_drops_nothing_when_*` | GPU-644 |
+| With `keep_every`, the first save at or past each multiple is a pinned full. | Test: `every_so_many_steps_a_full_is_kept_for_good`; the pins hold under the property above | GPU-646 |
 | A panic inside a save leaves a manager that still saves and loads. | Property: `a_panic_inside_a_save_does_not_wall_off_the_manager` | 0.1.0 |
 
 ## The remote

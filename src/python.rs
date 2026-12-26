@@ -367,6 +367,7 @@ impl MoonclipManager {
         keep_base_in_memory = true,
         s3_session_token = None,
         window_steps = None,
+        keep_every = None,
     ))]
     fn new(
         storage_root: &str,
@@ -395,6 +396,7 @@ impl MoonclipManager {
         keep_base_in_memory: bool,
         s3_session_token: Option<&str>,
         window_steps: Option<u64>,
+        keep_every: Option<u64>,
     ) -> PyResult<Self> {
         let compression = if compression_level == 0 {
             CompressionAlgo::None
@@ -428,6 +430,7 @@ impl MoonclipManager {
             } else {
                 None
             },
+            keep_every,
             remote_storage: None,
             remote_sync: None,
             save_dtype: parse_save_dtype(save_dtype)?,

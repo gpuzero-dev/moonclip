@@ -10,6 +10,9 @@
   first; if either fails nothing is dropped.
 - **`moonclip.write_tensors` writes tensors of a snapshot as a safetensors or
   `.pt` file (GPU-644)**, bit for bit, without the model in memory.
+- **`keep_every` keeps for good the state of every so many steps (GPU-646)**:
+  the first save at or past each multiple is a full and is pinned, so neither
+  the window nor `compact` takes it.
 - `Bucket.put_file` uploads a file without holding it in memory, and
   `Bucket.delete` removes an object (GPU-644).
 

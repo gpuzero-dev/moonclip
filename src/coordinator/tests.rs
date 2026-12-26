@@ -4020,3 +4020,54 @@ impl StorageBackend for NoRemote {
         Err(MoonclipError::Storage("no route".into()))
     }
 }
+
+/// The points somebody means to branch from stay, whole, whatever the window
+/// drops and whatever a finished run is reduced to (GPU-646).
+#[test]
+fn every_so_many_steps_a_full_is_kept_for_good() {
+    for window in [Some(4), None] {
+        let dir = tempfile::tempdir().unwrap();
+        let open = || {
+            let storage: Arc<dyn StorageBackend> = Arc::new(LocalStorage::new(dir.path()).unwrap());
+            Coordinator::new(storage, CoordinatorConfig {
+                retention: RetentionPolicy {
+                    max_full_snapshots: 2,
+                    max_total_snapshots: Some(3),
+                    window_steps: window,
+                    ..Default::default()
+                },
+                keep_every: Some(10),
+                ..Default::default()
+            })
+            .unwrap()
+        };
+        let mut coord = open();
+        // Without a window the caller saves when it likes, never at a multiple.
+        let steps: Vec<u64> = (1..=34).filter(|s| window.is_some() || s % 3 == 1).collect();
+        for step in steps {
+            if window.is_some() {
+                assert!(coord.wants(step) || step % 10 != 0, "step {step} is to be kept and was not wanted");
+            }
+            coord.save(step, evolving_state(step), HashMap::new()).unwrap();
+            if step == 22 {
+                // Opened again in the middle, as a resume does.
+                coord.flush().unwrap();
+                drop(coord);
+                coord = open();
+            }
+        }
+        coord.flush().unwrap();
+        let kept: Vec<u64> = if window.is_some() { vec![10, 20, 30] } else { vec![10, 22, 31] };
+        assert_eq!(coord.pinned_steps(), kept);
+        coord.compact(&[]).unwrap();
+        for step in &kept {
+            let listed = coord.list_snapshots();
+            let one = listed.iter().find(|s| s.step == *step).unwrap();
+            assert!(!one.is_delta, "step {step} needs another to be read");
+            assert_eq!(coord.load(one.id).unwrap()["w"], evolving_state(*step)[0].data);
+        }
+    }
+    let config = CoordinatorConfig { keep_every: Some(0), ..Default::default() };
+    let storage: Arc<dyn StorageBackend> = Arc::new(LocalStorage::new(tempfile::tempdir().unwrap().path()).unwrap());
+    assert!(matches!(Coordinator::new(storage, config), Err(MoonclipError::Config(_))));
+}
