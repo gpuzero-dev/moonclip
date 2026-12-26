@@ -55,7 +55,7 @@ thiserror = "2"
 chrono = { version = "0.4", default-features = false, features = ["clock", "serde"] }
 uuid = { version = "1", features = ["v4", "serde"] }
 rayon = "1.8"
-walkdir = "2"
+walkdir = "3"
 tempfile = "3"
 ureq = "3"
 # Signs the S3 requests (GPU-203): SigV4 and nothing else, no I/O, no
